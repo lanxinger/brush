@@ -403,8 +403,10 @@ async fn run_cli_ui_with_progress(
         }
     }
 
-    // A closed channel can also mean the worker panicked. Await it even after
+    // A closed channel can also mean the worker panicked. Drop the receiver
+    // first so a still-running pump exits, then await the handle even after
     // DoneTraining so failures during shutdown cannot look like success.
+    drop(messages);
     trainer_task.await;
     if let Some(error) = stream_error {
         return Err(error);
