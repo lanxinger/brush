@@ -22,7 +22,7 @@ fn main() -> anyhow::Result<()> {
     // `validate` guarantees a source is present when the viewer is off.
     let process = build_parsed_process(&args).expect("source must be present");
 
-    runtime.block_on(run_headless(process, args.train_stream.clone()))
+    brush_cli::exit_headless(runtime.block_on(run_headless(process, args.train_stream.clone())))
 }
 
 #[cfg(target_family = "wasm")]

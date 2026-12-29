@@ -83,7 +83,9 @@ fn main() -> Result<(), anyhow::Error> {
                 )?;
             } else {
                 let process = init_process.expect("Must provide a source");
-                brush_cli::run_headless(process, args.train_stream.clone()).await?;
+                brush_cli::exit_headless(
+                    brush_cli::run_headless(process, args.train_stream.clone()).await,
+                );
             }
 
             anyhow::Result::<(), anyhow::Error>::Ok(())

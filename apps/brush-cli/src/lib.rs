@@ -161,6 +161,27 @@ pub async fn run_headless(
     run_cli_ui_with_progress(process, train_stream_config, progress).await
 }
 
+/// Ends the process with the outcome of a headless run, skipping the exit
+/// handlers. The GPU device and its instance live in statics for the life of
+/// the process, so the driver's exit handler would tear the driver down under
+/// its own worker threads, which crashes some NVIDIA drivers.
+#[cfg(not(target_family = "wasm"))]
+pub fn exit_headless(result: Result<(), anyhow::Error>) -> ! {
+    use std::io::Write;
+
+    let code = match result {
+        Ok(()) => 0,
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "Error: {error:?}");
+            1
+        }
+    };
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // SAFETY: `_exit` only ends the process.
+    unsafe { libc::_exit(code) }
+}
+
 /// Install the CLI logger once, before GPU initialization, using `RUST_LOG`.
 pub fn init_cli_logging() -> Result<MultiProgress, anyhow::Error> {
     static LOGGING: std::sync::OnceLock<Result<MultiProgress, String>> = std::sync::OnceLock::new();
