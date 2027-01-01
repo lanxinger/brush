@@ -321,9 +321,8 @@ pub(crate) async fn train_stream(
             log::info!("LOD {current_lod}/{lod_levels}: Computing sensitivity scores...");
             let scores = compute_pup_scores(splats.clone(), &dataset.train, device).await;
             splats = decimate_to_count(splats, &scores, target_count).await;
-            // Decimation drops the old-N floor. Attach the target
-            // LOD floor before publishing the splats or running the first
-            // lower-resolution training step.
+            // Decimation keeps the selected rows of the previous floor.
+            // Refresh it for the target LOD before publishing or training.
             trainer.set_view_cams(lod_view_cams.clone());
             splats = trainer.apply_min_scale_floor(splats);
             slot.set(0, splats.clone());
@@ -870,13 +869,15 @@ async fn run_eval(
     }
     psnr /= count as f32;
     ssim /= count as f32;
-    let masked = (masked_count > 0).then(|| {
-        (
+    let masked = if masked_count > 0 {
+        Some((
             masked_psnr / masked_count as f32,
             masked_ssim / masked_count as f32,
             mask_coverage / masked_count as f32,
-        )
-    });
+        ))
+    } else {
+        None
+    };
     visualize.log_eval_stats(iter, psnr, ssim, masked)?;
     emitter
         .emit(ProcessMessage::TrainMessage(TrainMessage::EvalResult {

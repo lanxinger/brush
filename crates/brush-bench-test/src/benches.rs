@@ -213,12 +213,11 @@ mod forward_rendering {
 
     use burn::cubecl::future::block_on;
     use burn::module::Module;
-    use burn::{backend::wgpu::WgpuDevice, prelude::Device};
 
     use crate::benches::{ITERS_PER_SYNC, bench_camera, forward_iters, gen_splats};
 
     fn bench_forward(bencher: divan::Bencher, splat_count: usize, resolution: (u32, u32)) {
-        let device = Device::from(WgpuDevice::default()).autodiff();
+        let device = brush_process::default_device().autodiff();
         let splats = gen_splats(&device, splat_count).valid();
         let camera = bench_camera();
         block_on(async {
@@ -252,12 +251,11 @@ mod backward_rendering {
     const RESOLUTIONS: [(u32, u32); 4] = [(1024, 1024), (1920, 1080), (2560, 1440), (3200, 1800)];
 
     use burn::cubecl::future::block_on;
-    use burn::{backend::wgpu::WgpuDevice, prelude::Device};
 
     use crate::benches::{ITERS_PER_SYNC, backward_iters, bench_camera, gen_splats};
 
     fn bench_backward(bencher: divan::Bencher, splat_count: usize, resolution: (u32, u32)) {
-        let device = Device::from(WgpuDevice::default()).autodiff();
+        let device = brush_process::default_device().autodiff();
         let splats = gen_splats(&device, splat_count);
         let camera = bench_camera();
         block_on(async {
@@ -293,7 +291,6 @@ mod training {
     const SPLAT_COUNTS: [usize; 3] = [500_000, 1_000_000, 2_500_000];
 
     use burn::cubecl::future::block_on;
-    use burn::{backend::wgpu::WgpuDevice, prelude::Device};
     use glam::Vec3;
 
     use crate::benches::{
@@ -304,7 +301,7 @@ mod training {
 
     #[divan::bench(args = SPLAT_COUNTS)]
     fn train_steps(bencher: divan::Bencher, splat_count: usize) {
-        let device = Device::from(WgpuDevice::default()).autodiff();
+        let device = brush_process::default_device().autodiff();
         let batches = [
             generate_training_batch((1920, 1080), Vec3::new(0.0, 0.0, 5.0)),
             generate_training_batch((1920, 1080), Vec3::new(2.0, 0.0, 5.0)),

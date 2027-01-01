@@ -4,6 +4,13 @@
 
 ### Highlights
 
+#### Upstream changes through [`532458ca`](https://github.com/ArthurBrussee/brush/compare/f0c682cc...532458ca)
+
+- Added experimental CUDA training with `--features cuda`. Standard builds keep wgpu and the existing Apple Silicon optimizations.
+- Corrected thin-prism projection, lens distortion near image edges, and Nerfstudio and instant-ngp intrinsics. Added COLMAP `SIMPLE_FISHEYE` and `FISHEYE` support and projection tests against COLMAP.
+- Shared one seeded training order across loader tasks and kept the 3D filter aligned during LOD reduction. Compressed PLY decoding now handles extreme rotation values without producing NaNs.
+- Updated Burn, CubeCL, egui and Rerun, switched GPU kernels to read strided inputs, and moved WebAssembly constructors to startup. Builds now use Rust 1.101.
+
 #### Training performance
 
 Ported upstream [#546](https://github.com/ArthurBrussee/brush/pull/546) at `e827906d`: updated Burn/CubeCL, shared GPU scans, projection-side scale floors, compact gradients, and tile-reduced RGBA loss. The fork retains appearance compensation and native-MSL optimizer, raster, and saved-loss options.

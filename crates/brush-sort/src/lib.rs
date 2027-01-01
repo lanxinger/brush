@@ -17,21 +17,26 @@ pub fn radix_argsort(
     input_values: CubeTensor,
     sorting_bits: u32,
 ) -> (CubeTensor, CubeTensor) {
+    // Both buffers are read and written as u32 bit patterns (including
+    // the renderer's positive f32 depth keys).
+    for input in [&input_keys, &input_values] {
+        assert_eq!(input.rank(), 1, "sort expects vectors");
+        assert!(
+            matches!(input.dtype, DType::F32 | DType::I32 | DType::U32),
+            "sort expects 32-bit elements"
+        );
+        assert!(input.is_contiguous(), "sort expects contiguous vectors");
+    }
+    assert_eq!(
+        input_keys.device, input_values.device,
+        "sort inputs must share a device"
+    );
     assert_eq!(
         input_keys.shape()[0],
         input_values.shape()[0],
         "Input keys and values must have the same number of elements"
     );
     assert!(sorting_bits <= 32, "Can only sort up to 32 bits");
-    assert!(
-        input_keys.is_contiguous(),
-        "Please ensure input keys are contiguous"
-    );
-    assert!(
-        input_values.is_contiguous(),
-        "Please ensure input keys are contiguous"
-    );
-
     if input_keys.shape()[0] == 0 {
         return (input_keys, input_values);
     }
@@ -39,7 +44,7 @@ pub fn radix_argsort(
     let _span = tracing::trace_span!("Radix sort").entered();
 
     let client = input_keys.client.clone();
-    let max_n = input_keys.shape()[0] as u32;
+    let max_n = u32::try_from(input_keys.shape()[0]).expect("sort uses 32-bit indices");
     let device = input_keys.device.clone();
 
     let max_needed_wgs = max_n.div_ceil(BLOCK_SIZE);
@@ -65,15 +70,19 @@ pub fn radix_argsort(
     for pass in 0..sorting_bits.div_ceil(4) {
         let count_buf = create_tensor([(max_needed_wgs as usize) * 16], &device, DType::I32);
 
-        kernels::sort_count_kernel::launch(
-            &client,
-            num_wgs.clone(),
-            cube_dim,
-            num_keys_buf.clone().into_tensor_arg(),
-            cur_keys.clone().into_tensor_arg(),
-            count_buf.clone().into_tensor_arg(),
-            pass * 4,
-        );
+        // SAFETY: keys are gated on `num_keys`, `count_buf` has `BIN_COUNT` slots
+        // per block.
+        unsafe {
+            kernels::sort_count_kernel::launch_unchecked(
+                &client,
+                num_wgs.clone(),
+                cube_dim,
+                num_keys_buf.clone().into_tensor_arg(),
+                cur_keys.clone().into_tensor_arg(),
+                count_buf.clone().into_tensor_arg(),
+                pass * 4,
+            );
+        }
 
         {
             // Size `reduced_buf` to the real number of per-chunk totals. The
@@ -84,47 +93,59 @@ pub fn radix_argsort(
             let reduced_buf_size = num_reduce_wgs_count.div_ceil(BLOCK_SIZE).max(1) * BLOCK_SIZE;
             let reduced_buf = create_tensor([reduced_buf_size as usize], &device, DType::I32);
 
-            kernels::sort_reduce_kernel::launch(
-                &client,
-                num_reduce_wgs.clone(),
-                cube_dim,
-                num_keys_buf.clone().into_tensor_arg(),
-                count_buf.clone().into_tensor_arg(),
-                reduced_buf.clone().into_tensor_arg(),
-            );
-            kernels::sort_scan_kernel::launch(
-                &client,
-                CubeCount::Static(1, 1, 1),
-                cube_dim,
-                num_keys_buf.clone().into_tensor_arg(),
-                reduced_buf.clone().into_tensor_arg(),
-            );
+            // SAFETY: `reduced_buf` has a slot for every reduce group.
+            unsafe {
+                kernels::sort_reduce_kernel::launch_unchecked(
+                    &client,
+                    num_reduce_wgs.clone(),
+                    cube_dim,
+                    num_keys_buf.clone().into_tensor_arg(),
+                    count_buf.clone().into_tensor_arg(),
+                    reduced_buf.clone().into_tensor_arg(),
+                );
+            }
+            // SAFETY: gated on the number of reduce groups.
+            unsafe {
+                kernels::sort_scan_kernel::launch_unchecked(
+                    &client,
+                    CubeCount::Static(1, 1, 1),
+                    cube_dim,
+                    num_keys_buf.clone().into_tensor_arg(),
+                    reduced_buf.clone().into_tensor_arg(),
+                );
+            }
 
-            kernels::sort_scan_add_kernel::launch(
-                &client,
-                num_reduce_wgs.clone(),
-                cube_dim,
-                num_keys_buf.clone().into_tensor_arg(),
-                reduced_buf.into_tensor_arg(),
-                count_buf.clone().into_tensor_arg(),
-            );
+            // SAFETY: gated on the number of reduce groups and blocks.
+            unsafe {
+                kernels::sort_scan_add_kernel::launch_unchecked(
+                    &client,
+                    num_reduce_wgs.clone(),
+                    cube_dim,
+                    num_keys_buf.clone().into_tensor_arg(),
+                    reduced_buf.into_tensor_arg(),
+                    count_buf.clone().into_tensor_arg(),
+                );
+            }
         }
 
         let output_keys = create_tensor([max_n as usize], &device, cur_keys.dtype());
         let output_values = create_tensor([max_n as usize], &device, cur_vals.dtype());
 
-        kernels::sort_scatter_kernel::launch(
-            &client,
-            num_wgs.clone(),
-            cube_dim,
-            num_keys_buf.clone().into_tensor_arg(),
-            cur_keys.clone().into_tensor_arg(),
-            cur_vals.clone().into_tensor_arg(),
-            count_buf.into_tensor_arg(),
-            output_keys.clone().into_tensor_arg(),
-            output_values.clone().into_tensor_arg(),
-            pass * 4,
-        );
+        // SAFETY: keys and output slots are gated on `num_keys`.
+        unsafe {
+            kernels::sort_scatter_kernel::launch_unchecked(
+                &client,
+                num_wgs.clone(),
+                cube_dim,
+                num_keys_buf.clone().into_tensor_arg(),
+                cur_keys.clone().into_tensor_arg(),
+                cur_vals.clone().into_tensor_arg(),
+                count_buf.into_tensor_arg(),
+                output_keys.clone().into_tensor_arg(),
+                output_values.clone().into_tensor_arg(),
+                pass * 4,
+            );
+        }
 
         cur_keys = output_keys;
         cur_vals = output_values;
@@ -135,7 +156,7 @@ pub fn radix_argsort(
 #[cfg(test)]
 mod tests {
     use crate::radix_argsort;
-    use brush_cube::{CubeDevice, MainBackendBase, create_tensor_from_slice};
+    use brush_cube::{MainBackendBase, create_tensor_from_slice};
     use burn::backend::TensorMetadata;
     use burn::backend::ops::IntTensorOps;
     use burn::tensor::DType;
@@ -162,7 +183,7 @@ mod tests {
 
     #[wasm_bindgen_test(unsupported = tokio::test)]
     async fn empty_sort_returns_empty_inputs() {
-        let device = CubeDevice::Wgpu(brush_cube::test_helpers::test_device().await);
+        let device = brush_cube::test_helpers::test_device().await;
         let keys = create_tensor_from_slice::<i32>(&[], &device, DType::I32);
         let values = create_tensor_from_slice::<i32>(&[], &device, DType::I32);
 
@@ -186,7 +207,7 @@ mod tests {
             })
             .collect();
         let values_inp: Vec<u32> = (0..LEN as u32).collect();
-        let device = CubeDevice::Wgpu(brush_cube::test_helpers::test_device().await);
+        let device = brush_cube::test_helpers::test_device().await;
 
         for sorting_bits in SORTING_BITS {
             let effective_bits = sorting_bits.div_ceil(4) * 4;
@@ -247,7 +268,7 @@ mod tests {
 
     #[wasm_bindgen_test(unsupported = tokio::test)]
     async fn test_sorting() {
-        let device = CubeDevice::Wgpu(brush_cube::test_helpers::test_device().await);
+        let device = brush_cube::test_helpers::test_device().await;
 
         for i in 0..128 {
             let keys_inp = [
@@ -312,7 +333,7 @@ mod tests {
 
         let values_inp: Vec<_> = keys_inp.iter().map(|&x| x * 2 + 5).collect();
 
-        let device = CubeDevice::Wgpu(brush_cube::test_helpers::test_device().await);
+        let device = brush_cube::test_helpers::test_device().await;
         let keys = create_tensor_from_slice(&keys_inp, &device, DType::I32);
         let values = create_tensor_from_slice(&values_inp, &device, DType::I32);
         let (ret_keys, ret_values) = radix_argsort(keys, values, 32);
@@ -348,7 +369,7 @@ mod tests {
             .collect();
         let values_inp: Vec<u32> = (0..NUM_ELEMENTS).map(|i| i as u32).collect();
 
-        let device = CubeDevice::Wgpu(brush_cube::test_helpers::test_device().await);
+        let device = brush_cube::test_helpers::test_device().await;
         let keys = create_tensor_from_slice(&keys_inp, &device, DType::I32);
         let values = create_tensor_from_slice(&values_inp, &device, DType::I32);
         let (ret_keys, ret_values) = radix_argsort(keys, values, 32);
@@ -408,7 +429,7 @@ mod tests {
             expected_values[k as usize] = i as u32;
         }
 
-        let device = CubeDevice::Wgpu(brush_cube::test_helpers::test_device().await);
+        let device = brush_cube::test_helpers::test_device().await;
         let keys = create_tensor_from_slice(&keys_inp, &device, DType::I32);
         let values = create_tensor_from_slice(&values_inp, &device, DType::I32);
         let (ret_keys, ret_values) = radix_argsort(keys, values, 32);

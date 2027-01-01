@@ -11,6 +11,58 @@ async fn values<const D: usize>(tensor: Tensor<D>) -> Vec<f32> {
         .expect("f32 tensor")
 }
 
+#[tokio::test]
+async fn refinement_prunes_filtered_opacity_but_preserves_raw_params() {
+    let device = Device::from(brush_cube::test_helpers::test_device().await);
+    let config = TrainConfig {
+        total_train_iters: 100,
+        growth_stop_iter: 0,
+        split_at_screen_size: 0.0,
+        opac_decay: 0.0,
+        min_scale_factor: 1.0,
+        ..Default::default()
+    };
+    let bounds = BoundingBox::from_min_max(-glam::Vec3::ONE, glam::Vec3::ONE);
+    let mut trainer = SplatTrainer::new(&config, &device, bounds);
+    trainer.optim = Some(SplatOptim {
+        adam: AdamScaled::new(1e-15),
+        transforms: AdamState::new(None, false),
+        sh_coeffs: AdamState::new(None, true),
+        opacities: AdamState::new(None, false),
+    });
+
+    // All three start with unit scales and 0.5 opacity. Only the third
+    // falls below the prune threshold when the floor is applied.
+    let mut splats = Splats::from_raw(
+        vec![-1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0].repeat(3),
+        vec![0.0; 9],
+        vec![0.0; 9],
+        vec![0.0; 3],
+        SplatRenderMode::Mip,
+        &device,
+    )
+    .with_min_scale(Tensor::from_floats([1.0, 1.0, 10.0], &device));
+
+    // Change the camera scale in the final 10% and again during LOD.
+    for (iter, focal) in [(50, 1.0), (95, 2.0), (110, 4.0)] {
+        trainer.set_view_cams(vec![(glam::Vec3::ZERO, focal)]);
+        trainer.refine_record = Some(RefineRecord::new(splats.num_splats(), &device));
+        let (next, stats) = trainer.refine(iter, splats).await;
+        assert_eq!(stats.num_pruned, u32::from(iter == 50));
+        assert_eq!(values(next.log_scales()).await, [0.0; 6]);
+        let raw = values(next.raw_opacities.val()).await;
+        assert!(raw.iter().all(|v| v.abs() < 1e-6), "{raw:?}");
+        let floor = values(next.min_scale.clone().expect("floor refreshed")).await;
+        assert_eq!(floor.len(), 2);
+        assert!(
+            floor.iter().all(|v| (v - 1.0 / focal).abs() < 1e-6),
+            "{floor:?}"
+        );
+        splats = next;
+    }
+}
+
 fn seeded_state<const D: usize>(
     shape: [usize; D],
     second_shape: [usize; D],

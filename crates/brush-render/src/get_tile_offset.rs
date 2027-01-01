@@ -1,18 +1,18 @@
 use burn::cubecl;
 use burn::cubecl::cube;
 use burn::cubecl::frontend::CompilationArg;
-use burn::cubecl::frontend::IndexMutExpand;
 use burn::cubecl::prelude::*;
+use burn::cubecl::std::tensor::layout::linear::LinearViewMut;
 
 #[doc(hidden)]
 pub const CHECKS_PER_ITER: u32 = 8;
 
-#[cube(launch)]
+#[cube(launch_unchecked)]
 pub fn get_tile_offsets(
     num_inter: u32,
     num_tiles: u32,
     tile_id_from_isect: &Tensor<u32>,
-    tile_offsets: &mut Tensor<u32>,
+    tile_offsets: &mut LinearViewMut<'_, u32>,
 ) {
     // Compute linear position from 2D dispatch (for large dispatches that exceed 65535 workgroups)
     let workgroup_id = CUBE_POS_X + CUBE_POS_Y * CUBE_COUNT_X;
@@ -36,7 +36,7 @@ pub fn get_tile_offsets(
             if isect_id == 0 {
                 if tid < num_tiles {
                     // First intersection: always write the start of its tile.
-                    tile_offsets[tid as usize * 2] = 0;
+                    tile_offsets.write(tid as usize * 2, 0);
                 }
             } else {
                 let prev_tid = tile_id_from_isect[isect_id as usize - 1];
@@ -44,18 +44,18 @@ pub fn get_tile_offsets(
                     if prev_tid < num_tiles {
                         // Write the end of the previous tile, including when
                         // the current row is the out-of-range sentinel.
-                        tile_offsets[prev_tid as usize * 2 + 1] = isect_id;
+                        tile_offsets.write(prev_tid as usize * 2 + 1, isect_id);
                     }
                     if tid < num_tiles {
                         // Write the start of the current valid tile.
-                        tile_offsets[tid as usize * 2] = isect_id;
+                        tile_offsets.write(tid as usize * 2, isect_id);
                     }
                 }
             }
 
             if isect_id == num_inter - 1 && tid < num_tiles {
                 // Write the end of the last tile.
-                tile_offsets[tid as usize * 2 + 1] = isect_id + 1;
+                tile_offsets.write(tid as usize * 2 + 1, isect_id + 1);
             }
         }
     }
@@ -68,7 +68,7 @@ mod tests {
     use burn::backend::ops::IntTensorOps;
     use burn::cubecl::CubeDim;
     use burn::tensor::DType;
-    use burn_cubecl::{CubeDevice, tensor::CubeTensor};
+    use burn_cubecl::tensor::CubeTensor;
     use wasm_bindgen_test::wasm_bindgen_test;
 
     #[cfg(target_family = "wasm")]
@@ -108,26 +108,30 @@ mod tests {
         tile_ids.extend(std::iter::repeat_n(NUM_TILES, 13));
         let num_inter = tile_ids.len() as u32;
 
-        let device = CubeDevice::Wgpu(brush_cube::test_helpers::test_device().await);
+        let device = brush_cube::test_helpers::test_device().await;
         let tile_ids = create_tensor_from_slice(&tile_ids, &device, DType::I32);
         let offsets =
             create_tensor_from_slice(&vec![0u32; NUM_TILES as usize * 2], &device, DType::I32);
         let client = tile_ids.client.clone();
         let cube_dim = CubeDim::new_1d(256);
 
-        get_tile_offsets::launch(
-            &client,
-            burn::cubecl::calculate_cube_count_elemwise(
+        // SAFETY: the input holds num_inter ids, and the kernel ignores
+        // sentinel ids when writing the NUM_TILES start/end pairs.
+        unsafe {
+            get_tile_offsets::launch_unchecked(
                 &client,
-                num_inter as usize,
-                burn::cubecl::CubeDim::new_1d(cube_dim.x * CHECKS_PER_ITER),
-            ),
-            cube_dim,
-            num_inter,
-            NUM_TILES,
-            tile_ids.into_tensor_arg(),
-            offsets.clone().into_tensor_arg(),
-        );
+                burn::cubecl::calculate_cube_count_elemwise(
+                    &client,
+                    num_inter as usize,
+                    burn::cubecl::CubeDim::new_1d(cube_dim.x * CHECKS_PER_ITER),
+                ),
+                cube_dim,
+                num_inter,
+                NUM_TILES,
+                tile_ids.into_tensor_arg(),
+                offsets.clone().into_linear_view(),
+            );
+        }
 
         assert_eq!(read_u32(offsets).await, expected);
     }

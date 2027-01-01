@@ -1,9 +1,6 @@
 #![allow(clippy::match_wildcard_for_single_variants)]
 
-use crate::burn_glue::{
-    AutodiffMain, lift_to_autodiff, unwrap_ad_wgpu_float, wrap_ad_wgpu_float, wrap_wgpu_float,
-    wrap_wgpu_int,
-};
+use crate::burn_glue::{AutodiffMain, lift_to_autodiff, unwrap_ad_wgpu_float, wrap_ad_wgpu_float};
 use crate::{
     SplatOps, SplatRasterizerOps,
     camera::Camera,
@@ -11,9 +8,9 @@ use crate::{
     sh::sh_coeffs_for_degree,
     shaders::helpers::ProjectUniforms,
 };
-use brush_cube::{MainBackend, fusion::register_custom};
+use brush_cube::fusion::register_custom;
 use burn::backend::autodiff::checkpoint::strategy::CheckpointStrategy;
-use burn::backend::{Autodiff, ExtensionType, fusion::custom::TensorSpec};
+use burn::backend::{Autodiff, Dispatch, ExtensionType, fusion::custom::TensorSpec};
 use burn::{
     backend::{
         AutodiffBackend, Backend, TensorMetadata,
@@ -76,14 +73,12 @@ pub struct DeferredSplatGrads<B: Backend> {
     pub v_refine_weight: FloatTensor<B>,
 }
 
-/// Concrete backward kernels behind [`SplatOps::render`].
-///
-/// Deliberately not `: SplatOps`. This is the set of backends that have
-/// backward kernels, which is smaller than the set you can render on:
-/// `AutodiffMain` and the generated `Dispatch` impl `SplatOps` but have no
-/// meaningful `rasterize_bwd`, since these run on concrete tensors and are
-/// called from the `Backward` impl on the inner backend.
-// Keep the generated metadata argument bindings under a narrow allow.
+/// Concrete backward kernels behind [`SplatOps::render`]. Deliberately not
+/// `: SplatOps`: fewer backends have backward kernels than can render, and
+/// these run on concrete tensors from the inner backend's `Backward` impl.
+/// Wrapped so the allow reaches the generated Fusion impl, which binds every
+/// ordinary argument whether its metadata expression reads it or not.
+/// `Cube` is selected because burn dispatches the autodiff backend through it.
 mod bwd_ops {
     #![allow(unused_variables)]
     use super::{
@@ -97,7 +92,7 @@ mod bwd_ops {
     };
     use glam::Vec3;
 
-    #[burn::backend::backend_extension(Fusion)]
+    #[burn::backend::backend_extension(Cube, Fusion)]
     pub(crate) trait SplatBwdOps: Backend {
         /// Backward pass for rasterization. Returns the sparse `v_combined`
         /// buffer, `[num_visible, 10]` indexed by `compact_gid`: slots 0..8 are
@@ -294,9 +289,10 @@ fn project_bwd_deferred_sh_metadata(
 /// Raster inputs saved by this crate's forward pass.
 ///
 /// The fields and constructor stay private to this module so downstream safe
-/// callers cannot claim the invariants required by the unchecked native-MSL
+/// callers cannot claim the invariants required by the unchecked raster
 /// launch. Backend implementations can only consume a value produced by the
 /// private autodiff bridge below.
+#[derive(ExtensionType)]
 pub(crate) struct ForwardRasterBackward<B: Backend> {
     out_img: FloatTensor<B>,
     projected_splats: FloatTensor<B>,
@@ -370,9 +366,12 @@ impl<B: Backend> ForwardRasterBackward<B> {
 
 /// Crate-private bridge for backward work that relies on forward-produced
 /// tensor relationships. This is deliberately separate from [`SplatBwdOps`],
-/// whose safe public methods always retain kernel bounds checks.
+/// whose direct rasterization methods retain kernel bounds checks.
+#[burn::backend::backend_extension(Cube)]
 pub(crate) trait InternalSplatBwdOps: SplatBwdOps {
-    fn rasterize_bwd_from_forward(input: ForwardRasterBackward<Self>) -> RasterizeGrads<Self>;
+    fn rasterize_bwd_from_forward(
+        #[extension_type] input: ForwardRasterBackward<Self>,
+    ) -> RasterizeGrads<Self>;
 }
 
 /// State saved during forward pass for backward computation.
@@ -675,13 +674,7 @@ pub async fn render_splats_for_training(
     defer_sh_grad: bool,
     compute_coeffs_grad_sq: bool,
 ) -> TrainingSplatOutputDiff {
-    let defer_sh_grad = defer_sh_grad
-        && cfg!(all(
-            feature = "native-msl",
-            target_os = "macos",
-            target_arch = "aarch64",
-            not(target_family = "wasm")
-        ));
+    let defer_sh_grad = defer_sh_grad && crate::native_msl::is_apple_silicon_msl_build();
     render_splats_with_pass_and_refine_weight(
         splats,
         camera,
@@ -804,16 +797,16 @@ async fn render_splats_with_pass_and_refine_weight(
         SplatRenderMode::Default
     };
 
-    let min_scale_inner = crate::burn_glue::unwrap_wgpu_float(min_scale);
-    let transforms_inner: FloatTensor<MainBackend> = transforms_ad.primitive().clone();
-    let sh_inner: FloatTensor<MainBackend> = sh_coeffs_ad.into_primitive();
-    let raw_opac_inner: FloatTensor<MainBackend> = raw_opac_ad.primitive().clone();
+    let min_scale_inner = min_scale.into_dispatch();
+    let transforms_inner = transforms_ad.primitive().clone();
+    let sh_inner = sh_coeffs_ad.into_primitive();
+    let raw_opac_inner = raw_opac_ad.primitive().clone();
 
     assert!(
         pass.bwd_info(),
         "render_splats_with_pass requires a Backward variant"
     );
-    let output = <MainBackend as SplatRasterizerOps>::render_with_rasterizer(
+    let output = <Dispatch as SplatRasterizerOps>::render_with_rasterizer(
         camera,
         img_size,
         transforms_inner.clone(),
@@ -837,8 +830,8 @@ async fn render_splats_with_pass_and_refine_weight(
     let opacities_inner = output.aux.opacities.clone();
     let deferred_sh_grad = defer_sh_grad.then(|| DeferredShGradHandle {
         holder: deferred_sh_holder,
-        render_transforms: wrap_wgpu_float(transforms_inner.clone()),
-        global_from_compact_gid: wrap_wgpu_int(output.global_from_compact_gid.clone()),
+        render_transforms: Tensor::from_dispatch(transforms_inner.clone()),
+        global_from_compact_gid: Tensor::from_dispatch(output.global_from_compact_gid.clone()),
         project_uniforms: output.project_uniforms,
     });
 
@@ -874,9 +867,9 @@ async fn render_splats_with_pass_and_refine_weight(
         // `visible` / `max_radius` are render aux — they only feed refine
         // bookkeeping and never get a backward. Hand them back on the inner
         // backend directly so callers don't have to strip autodiff off them.
-        visible: wrap_wgpu_float(visible_inner),
-        max_radius: wrap_wgpu_float(max_radius_inner),
-        opacities: wrap_wgpu_float(opacities_inner),
+        visible: Tensor::from_dispatch(visible_inner),
+        max_radius: Tensor::from_dispatch(max_radius_inner),
+        opacities: Tensor::from_dispatch(opacities_inner),
         refine_weight_holder,
         coeffs_grad_sq_holder,
         deferred_sh_grad,

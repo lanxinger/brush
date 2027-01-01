@@ -34,8 +34,7 @@ pub mod train_state;
 
 use burn::tensor::{DType, Shape};
 use burn_cubecl::{
-    fusion::FusionCubeRuntime, kernel::into_contiguous, ops::numeric::zeros_client,
-    tensor::CubeTensor,
+    fusion::FusionCubeRuntime, kernel::into_contiguous, ops::numeric::zeros, tensor::CubeTensor,
 };
 use burn_fusion::FusionHandle;
 use burn_fusion::custom::{CustomOpIr, HandleContainer};
@@ -43,12 +42,14 @@ use burn_fusion::custom::{CustomOpIr, HandleContainer};
 pub(crate) use brush_cube::{AtomicAddF32, CasAtomicAdd, HfAtomicAdd};
 
 pub(crate) fn alloc_zeros(template: &CubeTensor, shape: Shape, dtype: DType) -> CubeTensor {
-    zeros_client(
-        template.client.clone(),
+    // Appearance kernels (including the atomic grid scatters) index flat
+    // buffers. Allocate one row so CUDA cannot insert padding between rows.
+    let flat = zeros(
         template.device.clone(),
-        shape,
+        Shape::new([shape.num_elements()]),
         dtype,
-    )
+    );
+    burn_cubecl::ops::reshape(flat, shape)
 }
 
 pub(crate) type FusionTensor = burn_fusion::FusionTensor<FusionCubeRuntime>;

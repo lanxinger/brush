@@ -10,7 +10,7 @@ use burn::cubecl::features::{AtomicUsage, Plane};
 use burn::cubecl::ir::{ElemType, FloatKind, Type};
 use burn::cubecl::{CubeDim, calculate_cube_count_elemwise};
 use burn::tensor::{DType, FloatDType};
-use burn_cubecl::{CubeBackend, kernel::into_contiguous};
+use burn_cubecl::CubeBackend;
 use glam::{Vec3, uvec2};
 
 use crate::bwd::burn_glue::{
@@ -50,7 +50,8 @@ fn use_unchecked_raster_bwd() -> bool {
     not(target_family = "wasm")
 )))]
 fn use_unchecked_raster_bwd() -> bool {
-    false
+    // Outside native MSL builds, use upstream's default for trusted launches.
+    true
 }
 
 #[cfg(all(
@@ -102,7 +103,6 @@ fn rasterize_bwd_impl(
 ) -> RasterizeGrads<CubeBackend> {
     let _span = tracing::trace_span!("rasterize_bwd").entered();
 
-    let v_output = into_contiguous(v_output);
     let device = out_img.device.clone();
     let num_visible = projected_splats.shape()[0].max(1);
     let client = projected_splats.client.clone();
@@ -148,6 +148,20 @@ fn rasterize_bwd_impl(
     );
     let unchecked_requested = trusted_forward && use_unchecked_raster_bwd();
     let use_unchecked = should_launch_unchecked(hard_floats, unchecked_requested, trusted_forward);
+    if use_unchecked {
+        let rgba = [img_size.y as usize, img_size.x as usize, 4];
+        assert_eq!(
+            out_img.shape().as_slice(),
+            rgba,
+            "Expected an RGBA forward image"
+        );
+        assert_eq!(
+            v_output.shape().as_slice(),
+            rgba,
+            "Expected an RGBA gradient"
+        );
+        assert_eq!(v_output.dtype, DType::F32, "Expected an f32 image gradient");
+    }
 
     tracing::trace_span!("RasterizeBackwards").in_scope(|| {
         use kernels::rasterize_backwards::{CasAtomicAdd, HfAtomicAdd, rasterize_backwards_kernel};
@@ -156,7 +170,7 @@ fn rasterize_bwd_impl(
             // `ForwardRasterBackward` produced by this crate's private autodiff bridge. The
             // selected rasterizer's tile-offset shape is asserted above, and the forward pass
             // guarantees ordered offsets bounded by the intersection buffer, valid compact IDs,
-            // fixed projected rows, and exact contiguous image/output sizes. Image and partial
+            // fixed projected rows, and matching image and gradient sizes. Image and partial
             // batch accesses remain guarded in the kernel. This path uses native float atomics,
             // not the CAS retry loop.
             unsafe {
@@ -165,10 +179,10 @@ fn rasterize_bwd_impl(
                     cube_count,
                     cube_dim,
                     compact_gid_from_isect.into_tensor_arg(),
-                    tile_offsets.into_tensor_arg(),
+                    tile_offsets.into_linear_view(),
                     projected_splats.into_tensor_arg(),
                     out_img.into_tensor_arg(),
-                    v_output.into_tensor_arg(),
+                    v_output.into_linear_view(),
                     v_combined.clone().into_tensor_arg(),
                     uniforms,
                     smooth_cutoff,
@@ -183,10 +197,10 @@ fn rasterize_bwd_impl(
                 cube_count,
                 cube_dim,
                 compact_gid_from_isect.into_tensor_arg(),
-                tile_offsets.into_tensor_arg(),
+                tile_offsets.into_linear_view(),
                 projected_splats.into_tensor_arg(),
                 out_img.into_tensor_arg(),
-                v_output.into_tensor_arg(),
+                v_output.into_linear_view(),
                 v_combined.clone().into_tensor_arg(),
                 uniforms,
                 smooth_cutoff,
@@ -202,10 +216,10 @@ fn rasterize_bwd_impl(
                 cube_count,
                 cube_dim,
                 compact_gid_from_isect.into_tensor_arg(),
-                tile_offsets.into_tensor_arg(),
+                tile_offsets.into_linear_view(),
                 projected_splats.into_tensor_arg(),
                 out_img.into_tensor_arg(),
-                v_output.into_tensor_arg(),
+                v_output.into_linear_view(),
                 v_combined.clone().into_tensor_arg(),
                 uniforms,
                 smooth_cutoff,
@@ -289,11 +303,6 @@ impl SplatBwdOps for CubeBackend {
 
         // The screen-area regulariser only acts in this backward kernel, so we
         // stamp the weight onto the uniforms here rather than in the forward.
-        let transforms = into_contiguous(transforms);
-        let sh_coeffs = into_contiguous(sh_coeffs);
-        let raw_opac = into_contiguous(raw_opac);
-        let min_scale = into_contiguous(min_scale);
-
         let device = transforms.device.clone();
         let client = transforms.client.clone();
 
@@ -337,27 +346,31 @@ impl SplatBwdOps for CubeBackend {
         let cube_dim = CubeDim::new_1d(kernels::project_backwards::WG_SIZE);
 
         tracing::trace_span!("ProjectBackwards").in_scope(|| {
-            kernels::project_backwards::project_backwards_kernel::launch(
-                &client,
-                calculate_cube_count_elemwise(&client, rows, cube_dim),
-                cube_dim,
-                transforms.into_tensor_arg(),
-                sh_coeffs.into_tensor_arg(),
-                raw_opac.into_tensor_arg(),
-                min_scale.into_tensor_arg(),
-                global_from_compact_gid.into_tensor_arg(),
-                v_combined.into_tensor_arg(),
-                v_transforms.clone().into_tensor_arg(),
-                v_coeffs.clone().into_tensor_arg(),
-                v_raw_opac.clone().into_tensor_arg(),
-                v_refine_weight.clone().into_tensor_arg(),
-                uniforms,
-                mip_splat,
-                has_min_scale,
-                project_uniforms.sh_degree,
-                project_uniforms.camera_model,
-                use_materialized_sh_grad,
-            );
+            // SAFETY: rows are gated on `num_visible`, and every output has one more row
+            // than that.
+            unsafe {
+                kernels::project_backwards::project_backwards_kernel::launch_unchecked(
+                    &client,
+                    calculate_cube_count_elemwise(&client, rows, cube_dim),
+                    cube_dim,
+                    transforms.into_linear_view(),
+                    sh_coeffs.into_linear_view(),
+                    raw_opac.into_linear_view(),
+                    min_scale.into_linear_view(),
+                    global_from_compact_gid.into_tensor_arg(),
+                    v_combined.into_linear_view(),
+                    v_transforms.clone().into_tensor_arg(),
+                    v_coeffs.clone().into_tensor_arg(),
+                    v_raw_opac.clone().into_tensor_arg(),
+                    v_refine_weight.clone().into_tensor_arg(),
+                    uniforms,
+                    mip_splat,
+                    has_min_scale,
+                    project_uniforms.sh_degree,
+                    project_uniforms.camera_model,
+                    use_materialized_sh_grad,
+                );
+            }
         });
 
         if let Some((transforms, global_from_compact_gid, v_combined)) = sh_grad_inputs {
@@ -370,9 +383,9 @@ impl SplatBwdOps for CubeBackend {
                     CubeDim::new_1d(kernels::sh_grad_materialize::SPLATS_PER_WG),
                 ),
                 CubeDim::new_1d(kernels::sh_grad_materialize::WG_SIZE),
-                transforms.into_tensor_arg(),
+                transforms.into_linear_view(),
                 global_from_compact_gid.into_tensor_arg(),
-                v_combined.into_tensor_arg(),
+                v_combined.into_linear_view(),
                 v_coeffs.clone().into_tensor_arg(),
                 project_uniforms.to_launch_object(),
                 project_uniforms.sh_degree,
@@ -400,9 +413,6 @@ impl SplatBwdOps for CubeBackend {
         v_combined: FloatTensor<Self>,
     ) -> DeferredSplatGrads<Self> {
         let _span = tracing::trace_span!("project_bwd_deferred_sh").entered();
-        let transforms = into_contiguous(transforms);
-        let sh_coeffs = into_contiguous(sh_coeffs);
-        let raw_opac = into_contiguous(raw_opac);
         let device = transforms.device.clone();
         let rows = project_uniforms.num_visible as usize + 1;
         let client = transforms.client.clone();
@@ -415,31 +425,36 @@ impl SplatBwdOps for CubeBackend {
         let v_refine_weight = create_tensor([rows], &device, DType::F32);
 
         tracing::trace_span!("ProjectBackwardsDeferredSh").in_scope(|| {
-            kernels::project_backwards::project_backwards_kernel::launch(
-                &client,
-                calculate_cube_count_elemwise(
+            // SAFETY: the forward map and raster gradients have one entry per
+            // visible splat. Row zero is reserved and the compile-time flag
+            // excludes all reads and writes to the placeholder SH buffer.
+            unsafe {
+                kernels::project_backwards::project_backwards_kernel::launch_unchecked(
                     &client,
-                    rows,
+                    calculate_cube_count_elemwise(
+                        &client,
+                        rows,
+                        CubeDim::new_1d(kernels::project_backwards::WG_SIZE),
+                    ),
                     CubeDim::new_1d(kernels::project_backwards::WG_SIZE),
-                ),
-                CubeDim::new_1d(kernels::project_backwards::WG_SIZE),
-                transforms.into_tensor_arg(),
-                sh_coeffs.into_tensor_arg(),
-                raw_opac.into_tensor_arg(),
-                into_contiguous(min_scale).into_tensor_arg(),
-                global_from_compact_gid.into_tensor_arg(),
-                v_combined.into_tensor_arg(),
-                v_transforms.clone().into_tensor_arg(),
-                unused_v_coeffs.into_tensor_arg(),
-                v_raw_opac.clone().into_tensor_arg(),
-                v_refine_weight.clone().into_tensor_arg(),
-                project_uniforms.to_launch_object(),
-                matches!(render_mode, SplatRenderMode::Mip),
-                has_min_scale,
-                project_uniforms.sh_degree,
-                project_uniforms.camera_model,
-                true,
-            );
+                    transforms.into_linear_view(),
+                    sh_coeffs.into_linear_view(),
+                    raw_opac.into_linear_view(),
+                    min_scale.into_linear_view(),
+                    global_from_compact_gid.into_tensor_arg(),
+                    v_combined.into_linear_view(),
+                    v_transforms.clone().into_tensor_arg(),
+                    unused_v_coeffs.into_tensor_arg(),
+                    v_raw_opac.clone().into_tensor_arg(),
+                    v_refine_weight.clone().into_tensor_arg(),
+                    project_uniforms.to_launch_object(),
+                    matches!(render_mode, SplatRenderMode::Mip),
+                    has_min_scale,
+                    project_uniforms.sh_degree,
+                    project_uniforms.camera_model,
+                    true,
+                );
+            }
         });
 
         DeferredSplatGrads {

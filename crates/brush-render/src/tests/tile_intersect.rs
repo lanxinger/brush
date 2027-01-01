@@ -5,7 +5,7 @@
 use crate::kernels::helpers::PROJECTED_LANES_USIZE;
 use crate::kernels::map_gaussians::{WG_SIZE, map_gaussians_to_intersect_kernel};
 use crate::shaders::helpers::{FINE_TILE_HEIGHT, FINE_TILE_WIDTH, TILE_WIDTH};
-use brush_cube::{CubeDevice, MainBackendBase, create_tensor, create_tensor_from_slice};
+use brush_cube::{MainBackendBase, create_tensor, create_tensor_from_slice};
 use burn::backend::ops::IntTensorOps;
 use burn::cubecl::{CubeDim, calculate_cube_count_elemwise};
 use burn::tensor::DType;
@@ -53,7 +53,7 @@ fn min_sigma_in_tile(s: &Splat, tx: u32, ty: u32, dims: TileDims) -> f64 {
 
 /// Run the real kernel and return each splat's emitted tile ids, sorted.
 async fn emitted_tiles(splats: &[Splat], dims: TileDims) -> Vec<Vec<u32>> {
-    let device = CubeDevice::Wgpu(brush_cube::test_helpers::test_device().await);
+    let device = brush_cube::test_helpers::test_device().await;
     let client = device.client();
 
     let mut projected = vec![0.0f32; splats.len() * PROJECTED_LANES_USIZE];
@@ -73,20 +73,23 @@ async fn emitted_tiles(splats: &[Splat], dims: TileDims) -> Vec<Vec<u32>> {
     let gids = create_tensor([num_slots], &device, DType::U32);
 
     let cube_dim = CubeDim::new_1d(WG_SIZE);
-    map_gaussians_to_intersect_kernel::launch(
-        &client,
-        calculate_cube_count_elemwise(&client, splats.len(), cube_dim),
-        cube_dim,
-        create_tensor_from_slice(&projected, &device, DType::F32).into_tensor_arg(),
-        create_tensor_from_slice(&cum_counts, &device, DType::U32).into_tensor_arg(),
-        tile_ids.clone().into_tensor_arg(),
-        gids.into_tensor_arg(),
-        TILE_BW,
-        TILE_BH,
-        splats.len() as u32,
-        dims.width,
-        dims.height,
-    );
+    // SAFETY: the same sizes the renderer uses.
+    unsafe {
+        map_gaussians_to_intersect_kernel::launch_unchecked(
+            &client,
+            calculate_cube_count_elemwise(&client, splats.len(), cube_dim),
+            cube_dim,
+            create_tensor_from_slice(&projected, &device, DType::F32).into_tensor_arg(),
+            create_tensor_from_slice(&cum_counts, &device, DType::U32).into_tensor_arg(),
+            tile_ids.clone().into_tensor_arg(),
+            gids.into_tensor_arg(),
+            TILE_BW,
+            TILE_BH,
+            splats.len() as u32,
+            dims.width,
+            dims.height,
+        );
+    }
 
     let tile_ids = MainBackendBase::int_into_data(tile_ids)
         .await

@@ -15,6 +15,7 @@
 use burn::cubecl;
 use burn::cubecl::cube;
 use burn::cubecl::prelude::*;
+use burn::cubecl::std::tensor::layout::linear::LinearView;
 
 use crate::kernels::helpers::{
     ALPHA_CUTOFF_MID, alpha_cutoff_weight, alpha_cutoff_weight_deriv, read_projected_splat,
@@ -63,10 +64,10 @@ pub use brush_cube::{AtomicAddF32, CasAtomicAdd, HfAtomicAdd};
 #[cube(launch, launch_unchecked)]
 pub fn rasterize_backwards_kernel<A: AtomicAddF32>(
     compact_gid_from_isect: &Tensor<u32>,
-    tile_offsets: &Tensor<u32>,
+    tile_offsets: &LinearView<'_, u32>,
     projected: &Tensor<f32>,
     output: &Tensor<f32>,
-    v_output: &Tensor<f32>,
+    v_output: &LinearView<'_, f32>,
     v_splats: &mut Tensor<Atomic<A::Storage>>,
     u: RasterizeUniforms,
     #[comptime] smooth_cutoff: bool,
@@ -122,7 +123,8 @@ pub fn rasterize_backwards_kernel<A: AtomicAddF32>(
             tile_height,
         );
         if splat_active {
-            let base = (compact_gid * 10u32) as usize;
+            // Views can't hold atomics, so go through the stride by hand.
+            let base = compact_gid as usize * v_splats.stride(0);
             A::add(&v_splats[base], grad.xy_x);
             A::add(&v_splats[base + 1], grad.xy_y);
             A::add(&v_splats[base + 2], grad.conic_x);
@@ -153,11 +155,11 @@ fn tile_origin(
 }
 
 #[cube]
-fn load_range(tile_offsets: &Tensor<u32>, tile_id: u32) -> (u32, u32) {
+fn load_range(tile_offsets: &LinearView<'_, u32>, tile_id: u32) -> (u32, u32) {
     let mut range_buf = Shared::new_slice(2usize);
     if UNIT_POS == 0u32 {
-        range_buf[0] = tile_offsets[(tile_id * 2u32) as usize];
-        range_buf[1] = tile_offsets[(tile_id * 2u32 + 1u32) as usize];
+        range_buf[0] = tile_offsets.read((tile_id * 2u32) as usize);
+        range_buf[1] = tile_offsets.read((tile_id * 2u32 + 1u32) as usize);
     }
     // Uniform-marked loads so loop bounds derived from these don't trip
     // WebGPU's "barrier in non-uniform control flow" check.
@@ -245,7 +247,7 @@ fn accumulate_grads_for_batch(
     batch_idx: u32,
     pix_state: &mut Shared<[f32]>,
     output: &Tensor<f32>,
-    v_output: &Tensor<f32>,
+    v_output: &LinearView<'_, f32>,
     u: RasterizeUniforms,
     #[comptime] smooth_cutoff: bool,
     #[comptime] compute_refine_weight: bool,
@@ -312,10 +314,10 @@ fn accumulate_grads_for_batch(
                         // recovers an Apple-GPU occupancy slot.
                         let pix_id = pix_x + pix_y * u.img_w;
                         let pix_base = (pix_id * 4u32) as usize;
-                        let v_o_x = v_output[pix_base];
-                        let v_o_y = v_output[pix_base + 1];
-                        let v_o_z = v_output[pix_base + 2];
-                        let v_a = v_output[pix_base + 3];
+                        let v_o_x = v_output.read(pix_base);
+                        let v_o_y = v_output.read(pix_base + 1);
+                        let v_o_z = v_output.read(pix_base + 2);
+                        let v_a = v_output.read(pix_base + 3);
                         let final_a = output[pix_base + 3];
                         let t_final = 1.0f32 - final_a;
                         let v_o_w =

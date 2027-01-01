@@ -177,7 +177,7 @@ mod native {
 
     fn share_packed(data: TensorData) -> TensorData {
         let (bytes, shape, dtype) = data.into_parts();
-        TensorData::from_bytes(bytes.shared(), shape, dtype)
+        TensorData::from_bytes(bytes.into_shared(), shape, dtype)
     }
 
     async fn load_checkpoint(

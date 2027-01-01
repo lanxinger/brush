@@ -17,10 +17,11 @@ use burn::backend::TensorMetadata;
 use burn::backend::ops::TransactionPrimitive;
 use burn::backend::ops::{FloatTensorOps, IntTensorOps, TransactionOps};
 use burn::backend::tensor::FloatTensor;
+use burn::cubecl::CubeCount;
 use burn::cubecl::CubeDim;
 use burn::cubecl::calculate_cube_count_elemwise;
 use burn::tensor::{DType, FloatDType, IntDType};
-use burn_cubecl::{CubeBackend, kernel::into_contiguous};
+use burn_cubecl::CubeBackend;
 use glam::{Vec3, uvec2};
 use kernels::types::RasterizeUniformsLaunch;
 use std::f32::consts::PI;
@@ -104,18 +105,29 @@ impl SplatRasterizerOps for CubeBackend {
         let tile_height = rasterizer.tile_height();
         let tile_size = rasterizer.tile_size();
 
-        let transforms = into_contiguous(transforms);
-        let sh_coeffs = into_contiguous(sh_coeffs);
-        let raw_opacities = into_contiguous(raw_opacities);
-        let min_scale = into_contiguous(min_scale);
-
-        DimCheck::new()
+        let dims = DimCheck::new()
             .check_dims("transforms", &transforms, &["D".into(), 10.into()])
             .check_dims("sh_coeffs", &sh_coeffs, &["D".into(), "C".into(), 3.into()])
             .check_dims("raw_opacities", &raw_opacities, &["D".into()]);
+        if has_min_scale {
+            dims.check_dims("min_scale", &min_scale, &["D".into()]);
+        }
 
-        let total_splats = transforms.shape()[0] as u32;
-        let sh_degree = sh_degree_from_coeffs(sh_coeffs.shape()[1] as u32);
+        let total_splats = u32::try_from(transforms.shape()[0]).expect("Too many splats");
+        let sh_coeffs_per_channel = u32::try_from(sh_coeffs.shape()[1]).expect("Too many SH bases");
+        let sh_degree = sh_degree_from_coeffs(sh_coeffs_per_channel);
+        // All kernel offsets are u32, including the backward's extra zero row
+        // and the forward rasterizer's padded edge tiles.
+        let tile_bounds = calc_tile_bounds_for_dims(img_size, tile_width, tile_height);
+        assert!(
+            total_splats < u32::MAX / 10u32.max(sh_coeffs_per_channel * 3),
+            "Too many splats for 32-bit projection offsets"
+        );
+        assert!(
+            u64::from(tile_bounds.x) * u64::from(tile_bounds.y) <= u64::from(u32::MAX / tile_size)
+                && u64::from(img_size.x) * u64::from(img_size.y) <= u64::from(u32::MAX / 4),
+            "Image too large for 32-bit raster offsets"
+        );
         let mip_splat = matches!(render_mode, SplatRenderMode::Mip);
 
         // Cull splats beyond the lens' diagonal fov with some margin, but never
@@ -133,7 +145,7 @@ impl SplatRasterizerOps for CubeBackend {
             pinhole_params,
             camera_position: [camera.position.x, camera.position.y, camera.position.z, 0.0],
             img_size: img_size.into(),
-            tile_bounds: calc_tile_bounds_for_dims(img_size, tile_width, tile_height).into(),
+            tile_bounds: tile_bounds.into(),
             sh_degree,
             total_splats,
             num_visible: 0, // num_visible — not yet known.
@@ -154,7 +166,7 @@ impl SplatRasterizerOps for CubeBackend {
         // their normal contracts: RGBA f32 for backward-enabled renders and
         // packed RGBA8 bits for forward-only renders.
         if total_splats == 0 {
-            let tile_bounds: glam::UVec2 = project_uniforms.tile_bounds.into();
+            #[cfg(feature = "raster-census")]
             let num_tiles = tile_bounds.x * tile_bounds.y;
             let tile_offsets = Self::int_zeros(
                 [tile_bounds.y as usize, tile_bounds.x as usize, 2].into(),
@@ -200,30 +212,30 @@ impl SplatRasterizerOps for CubeBackend {
                     background.y,
                     background.z,
                 );
-                kernels::rasterize::rasterize_kernel::launch(
-                    &client,
-                    burn::cubecl::calculate_cube_count_elemwise(
+                // SAFETY: every tile has an empty range, so no splat buffers
+                // are read. Only in-bounds pixels write to the output.
+                unsafe {
+                    kernels::rasterize::rasterize_kernel::launch_unchecked(
                         &client,
-                        (num_tiles * tile_size) as usize,
-                        burn::cubecl::CubeDim::new_1d(tile_size),
-                    ),
-                    CubeDim::new_1d(tile_size),
-                    compact_gid_from_isect.clone().into_tensor_arg(),
-                    tile_offsets.clone().into_tensor_arg(),
-                    projected_splats.clone().into_tensor_arg(),
-                    out_packed_arg.into_tensor_arg(),
-                    out_f32_arg.into_tensor_arg(),
-                    global_from_compact_gid.clone().into_tensor_arg(),
-                    visible.clone().into_tensor_arg(),
-                    uniforms,
-                    // Precomputed divisor for the tiles-per-row split in the
-                    // per-pixel index math, including the empty-scene path.
-                    project_uniforms.tile_bounds[0],
-                    bwd_info,
-                    smooth_cutoff,
-                    tile_width,
-                    tile_height,
-                );
+                        CubeCount::Static(tile_bounds.x, tile_bounds.y, 1),
+                        CubeDim::new_1d(tile_size),
+                        compact_gid_from_isect.clone().into_tensor_arg(),
+                        tile_offsets.clone().into_linear_view(),
+                        projected_splats.clone().into_tensor_arg(),
+                        out_packed_arg.into_tensor_arg(),
+                        out_f32_arg.into_tensor_arg(),
+                        global_from_compact_gid.clone().into_tensor_arg(),
+                        visible.clone().into_tensor_arg(),
+                        uniforms,
+                        // Precomputed divisor for the tiles-per-row split in the
+                        // per-pixel index math, including the empty-scene path.
+                        project_uniforms.tile_bounds[0],
+                        bwd_info,
+                        smooth_cutoff,
+                        tile_width,
+                        tile_height,
+                    );
+                }
             });
 
             #[cfg(feature = "raster-census")]
@@ -286,7 +298,8 @@ impl SplatRasterizerOps for CubeBackend {
 
             let total_splats = project_uniforms.total_splats as usize;
             let num_visible_buf = Self::int_zeros([1].into(), &device, IntDType::U32);
-            let num_intersections_buf = Self::int_zeros([1].into(), &device, IntDType::U32);
+            // Count plus a sticky overflow flag, read back together below.
+            let num_intersections_buf = Self::int_zeros([2].into(), &device, IntDType::U32);
             let intersect_counts = Self::int_zeros([total_splats].into(), &device, IntDType::U32);
             let max_radius = Self::float_zeros([total_splats].into(), &device, FloatDType::F32);
 
@@ -301,29 +314,33 @@ impl SplatRasterizerOps for CubeBackend {
             let uniforms = project_uniforms.to_launch_object();
             let cube_dim = CubeDim::new_1d(kernels::project_forward::WG_SIZE);
 
-            kernels::project_forward::project_forward_kernel::launch(
-                &client,
-                calculate_cube_count_elemwise(&client, total_splats, cube_dim),
-                cube_dim,
-                transforms.clone().into_tensor_arg(),
-                raw_opacities.clone().into_tensor_arg(),
-                min_scale.clone().into_tensor_arg(),
-                global_from_presort_gid.clone().into_tensor_arg(),
-                compact_from_global.clone().into_tensor_arg(),
-                opacities.clone().into_tensor_arg(),
-                depths.clone().into_tensor_arg(),
-                num_visible_buf.clone().into_tensor_arg(),
-                intersect_counts.clone().into_tensor_arg(),
-                num_intersections_buf.clone().into_tensor_arg(),
-                max_radius.clone().into_tensor_arg(),
-                uniforms,
-                mip_splat,
-                has_min_scale,
-                bwd_info,
-                camera.camera_model,
-                tile_width,
-                tile_height,
-            );
+            // SAFETY: splats index up to `total_splats`, the length `DimCheck` checked
+            // and the outputs are created with; `write_id` counts the same splats.
+            unsafe {
+                kernels::project_forward::project_forward_kernel::launch_unchecked(
+                    &client,
+                    calculate_cube_count_elemwise(&client, total_splats, cube_dim),
+                    cube_dim,
+                    transforms.clone().into_linear_view(),
+                    raw_opacities.clone().into_linear_view(),
+                    min_scale.clone().into_linear_view(),
+                    global_from_presort_gid.clone().into_tensor_arg(),
+                    compact_from_global.clone().into_tensor_arg(),
+                    opacities.clone().into_tensor_arg(),
+                    depths.clone().into_tensor_arg(),
+                    num_visible_buf.clone().into_tensor_arg(),
+                    intersect_counts.clone().into_tensor_arg(),
+                    num_intersections_buf.clone().into_tensor_arg(),
+                    max_radius.clone().into_tensor_arg(),
+                    uniforms,
+                    mip_splat,
+                    has_min_scale,
+                    bwd_info,
+                    camera.camera_model,
+                    tile_width,
+                    tile_height,
+                );
+            }
             (
                 global_from_presort_gid,
                 compact_from_global,
@@ -337,9 +354,7 @@ impl SplatRasterizerOps for CubeBackend {
         };
 
         // Read both atomic counts in one transaction BEFORE the sort.
-        let (num_visible, num_intersections) = if total_splats == 0 {
-            (0, 0)
-        } else {
+        let (num_visible, num_intersections) = {
             let tp = TransactionPrimitive::<Self>::new(
                 vec![],
                 vec![],
@@ -353,21 +368,26 @@ impl SplatRasterizerOps for CubeBackend {
                 .clone()
                 .try_into_vec::<u32>()
                 .expect("num_visible")[0];
-            let num_intersections = data.read_ints[1]
+            let counts = data.read_ints[1]
                 .clone()
                 .try_into_vec::<u32>()
-                .expect("num_intersections")[0];
-            (num_visible, num_intersections)
+                .expect("num_intersections");
+            assert_eq!(
+                counts[1], 0,
+                "Too many splat-tile intersections for 32-bit offsets"
+            );
+            (num_visible, counts[0])
         };
 
         project_uniforms.num_visible = num_visible;
 
-        let mip_splat = matches!(render_mode, SplatRenderMode::Mip);
-        let img_size: glam::UVec2 = project_uniforms.img_size.into();
-        let tile_bounds: glam::UVec2 = project_uniforms.tile_bounds.into();
         let num_visible_sz = (num_visible as usize).max(1);
 
-        let global_from_compact_gid = {
+        let global_from_compact_gid = if num_visible == 0 {
+            // The one padding slot was never written, and CUDA doesn't zero
+            // new buffers, so the gather below would use garbage as an index.
+            Self::int_zeros([1].into(), &device, IntDType::U32)
+        } else {
             let depths = Self::float_slice(depths, &[(0..num_visible_sz).into()]);
             let global_from_presort_gid =
                 Self::int_slice(global_from_presort_gid, &[(0..num_visible_sz).into()]);
@@ -386,24 +406,28 @@ impl SplatRasterizerOps for CubeBackend {
         tracing::trace_span!("ProjectVisible").in_scope(|| {
             let uniforms = project_uniforms.to_launch_object();
             let cube_dim = CubeDim::new_1d(kernels::project_visible::WG_SIZE);
-            kernels::project_visible::project_visible_kernel::launch(
-                &client,
-                calculate_cube_count_elemwise(&client, num_visible as usize, cube_dim),
-                cube_dim,
-                transforms.into_tensor_arg(),
-                sh_coeffs.into_tensor_arg(),
-                raw_opacities.into_tensor_arg(),
-                min_scale.into_tensor_arg(),
-                global_from_compact_gid.clone().into_tensor_arg(),
-                compact_from_global.clone().into_tensor_arg(),
-                projected_splats.clone().into_tensor_arg(),
-                uniforms,
-                mip_splat,
-                has_min_scale,
-                bwd_info,
-                sh_degree,
-                camera.camera_model,
-            );
+            // SAFETY: `global_from_compact_gid` holds `num_visible` valid splat ids, and
+            // the outputs have one row per id.
+            unsafe {
+                kernels::project_visible::project_visible_kernel::launch_unchecked(
+                    &client,
+                    calculate_cube_count_elemwise(&client, num_visible as usize, cube_dim),
+                    cube_dim,
+                    transforms.into_linear_view(),
+                    sh_coeffs.into_linear_view(),
+                    raw_opacities.into_linear_view(),
+                    min_scale.into_linear_view(),
+                    global_from_compact_gid.clone().into_tensor_arg(),
+                    compact_from_global.clone().into_tensor_arg(),
+                    projected_splats.clone().into_tensor_arg(),
+                    uniforms,
+                    mip_splat,
+                    has_min_scale,
+                    bwd_info,
+                    sh_degree,
+                    camera.camera_model,
+                );
+            }
         });
         let num_tiles = tile_bounds.x * tile_bounds.y;
         let buffer_size = (num_intersections as usize).max(1);
@@ -411,20 +435,24 @@ impl SplatRasterizerOps for CubeBackend {
         let compact_gid_from_isect = create_tensor([buffer_size], &device, DType::U32);
         tracing::trace_span!("MapGaussiansToIntersect").in_scope(|| {
             let cube_dim = CubeDim::new_1d(kernels::map_gaussians::WG_SIZE);
-            kernels::map_gaussians::map_gaussians_to_intersect_kernel::launch(
-                &client,
-                calculate_cube_count_elemwise(&client, num_visible as usize, cube_dim),
-                cube_dim,
-                projected_splats.clone().into_tensor_arg(),
-                cum_tiles_hit.clone().into_tensor_arg(),
-                tile_id_from_isect.clone().into_tensor_arg(),
-                compact_gid_from_isect.clone().into_tensor_arg(),
-                project_uniforms.tile_bounds[0],
-                project_uniforms.tile_bounds[1],
-                num_visible,
-                tile_width,
-                tile_height,
-            );
+            // SAFETY: each splat stays inside its slots from the prefix sum, which add
+            // up to `num_intersections`.
+            unsafe {
+                kernels::map_gaussians::map_gaussians_to_intersect_kernel::launch_unchecked(
+                    &client,
+                    calculate_cube_count_elemwise(&client, num_visible as usize, cube_dim),
+                    cube_dim,
+                    projected_splats.clone().into_tensor_arg(),
+                    cum_tiles_hit.clone().into_tensor_arg(),
+                    tile_id_from_isect.clone().into_tensor_arg(),
+                    compact_gid_from_isect.clone().into_tensor_arg(),
+                    project_uniforms.tile_bounds[0],
+                    project_uniforms.tile_bounds[1],
+                    num_visible,
+                    tile_width,
+                    tile_height,
+                );
+            }
         });
         let bits = u32::BITS - num_tiles.leading_zeros();
         let (tile_id_from_isect, compact_gid_from_isect) = tracing::trace_span!("Tile sort")
@@ -436,19 +464,22 @@ impl SplatRasterizerOps for CubeBackend {
             IntDType::U32,
         );
         tracing::trace_span!("GetTileOffsets").in_scope(|| {
-            get_tile_offsets::launch(
-                &client,
-                calculate_cube_count_elemwise(
+            // SAFETY: reads are gated on `num_intersections`, writes on `num_tiles`.
+            unsafe {
+                get_tile_offsets::launch_unchecked(
                     &client,
-                    num_intersections as usize,
-                    CubeDim::new_1d(cube_dim.x * CHECKS_PER_ITER),
-                ),
-                cube_dim,
-                num_intersections,
-                num_tiles,
-                tile_id_from_isect.into_tensor_arg(),
-                tile_offsets.clone().into_tensor_arg(),
-            );
+                    calculate_cube_count_elemwise(
+                        &client,
+                        num_intersections as usize,
+                        CubeDim::new_1d(cube_dim.x * CHECKS_PER_ITER),
+                    ),
+                    cube_dim,
+                    num_intersections,
+                    num_tiles,
+                    tile_id_from_isect.into_tensor_arg(),
+                    tile_offsets.clone().into_linear_view(),
+                );
+            }
         });
         #[cfg(feature = "raster-census")]
         let raster_census_capture = if bwd_info {
@@ -503,30 +534,31 @@ impl SplatRasterizerOps for CubeBackend {
                 background.z,
             );
             // One cube per tile, one thread per pixel in it.
-            kernels::rasterize::rasterize_kernel::launch(
-                &client,
-                burn::cubecl::calculate_cube_count_elemwise(
+            let cube_dim = CubeDim::new_1d(tile_size);
+            // SAFETY: exactly one cube per tile, `tile_offsets` ranges lie inside the
+            // intersections, and pixel writes are gated on the image size.
+            unsafe {
+                kernels::rasterize::rasterize_kernel::launch_unchecked(
                     &client,
-                    (num_tiles * tile_size) as usize,
-                    burn::cubecl::CubeDim::new_1d(tile_size),
-                ),
-                CubeDim::new_1d(tile_size),
-                compact_gid_from_isect.clone().into_tensor_arg(),
-                tile_offsets.clone().into_tensor_arg(),
-                projected_splats.clone().into_tensor_arg(),
-                out_packed_arg.into_tensor_arg(),
-                out_f32_arg.into_tensor_arg(),
-                global_from_compact_gid.clone().into_tensor_arg(),
-                visible.clone().into_tensor_arg(),
-                uniforms,
-                // Precomputed divisor for the tiles-per-row split in the
-                // per-pixel index math.
-                project_uniforms.tile_bounds[0],
-                bwd_info,
-                smooth_cutoff,
-                tile_width,
-                tile_height,
-            );
+                    CubeCount::Static(tile_bounds.x, tile_bounds.y, 1),
+                    cube_dim,
+                    compact_gid_from_isect.clone().into_tensor_arg(),
+                    tile_offsets.clone().into_linear_view(),
+                    projected_splats.clone().into_tensor_arg(),
+                    out_packed_arg.into_tensor_arg(),
+                    out_f32_arg.into_tensor_arg(),
+                    global_from_compact_gid.clone().into_tensor_arg(),
+                    visible.clone().into_tensor_arg(),
+                    uniforms,
+                    // Precomputed divisor for the tiles-per-row split in the
+                    // per-pixel index math.
+                    project_uniforms.tile_bounds[0],
+                    bwd_info,
+                    smooth_cutoff,
+                    tile_width,
+                    tile_height,
+                );
+            }
         });
         #[cfg(feature = "raster-census")]
         if let Some((request, pre_offsets)) = raster_census_capture {

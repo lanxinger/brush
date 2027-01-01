@@ -15,10 +15,11 @@ pub const BIN_COUNT_USIZE: usize = BIN_COUNT as usize;
 #[cube]
 #[allow(clippy::manual_div_ceil)]
 fn div_ceil(a: u32, b: u32) -> u32 {
-    (a + b - 1u32) / b
+    // Both arguments are nonzero. Avoid wrapping for lengths near u32::MAX.
+    (a - 1u32) / b + 1u32
 }
 
-#[cube(launch)]
+#[cube(launch_unchecked)]
 pub fn sort_count_kernel(
     num_keys_arr: &Tensor<u32>,
     src: &Tensor<u32>,
@@ -57,7 +58,7 @@ pub fn sort_count_kernel(
     }
 }
 
-#[cube(launch)]
+#[cube(launch_unchecked)]
 pub fn sort_reduce_kernel(
     num_keys_arr: &Tensor<u32>,
     counts: &Tensor<u32>,
@@ -92,7 +93,7 @@ pub fn sort_reduce_kernel(
     }
 }
 
-#[cube(launch)]
+#[cube(launch_unchecked)]
 pub fn sort_scan_kernel(num_keys_arr: &Tensor<u32>, reduced: &mut Tensor<u32>) {
     let num_keys = num_keys_arr[0];
     let num_wgs = div_ceil(num_keys, BLOCK_SIZE);
@@ -132,7 +133,7 @@ pub fn sort_scan_kernel(num_keys_arr: &Tensor<u32>, reduced: &mut Tensor<u32>) {
     }
 }
 
-#[cube(launch)]
+#[cube(launch_unchecked)]
 pub fn sort_scan_add_kernel(
     num_keys_arr: &Tensor<u32>,
     reduced: &Tensor<u32>,
@@ -179,7 +180,7 @@ pub fn sort_scan_add_kernel(
     }
 }
 
-#[cube(launch)]
+#[cube(launch_unchecked)]
 pub fn sort_scatter_kernel(
     num_keys_arr: &Tensor<u32>,
     src: &Tensor<u32>,
@@ -251,11 +252,11 @@ pub fn sort_scatter_kernel(
         sync_cube();
 
         if PLANE_DIM >= BIN_COUNT {
-            let v = select(
-                UNIT_POS_PLANE < BIN_COUNT,
-                Atomic::load(&local_histogram[UNIT_POS_PLANE as usize]),
-                0u32,
-            );
+            // `select` would evaluate the load even in lanes past the last bin.
+            let mut v = 0u32;
+            if UNIT_POS_PLANE < BIN_COUNT {
+                v = Atomic::load(&local_histogram[UNIT_POS_PLANE as usize]);
+            }
             let inclusive = plane_inclusive_sum(v);
             if subgroup_id == 0u32 && UNIT_POS_PLANE < BIN_COUNT {
                 lds_scratch[UNIT_POS_PLANE as usize] = inclusive;

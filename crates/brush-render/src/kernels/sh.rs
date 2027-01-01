@@ -11,6 +11,7 @@
 use burn::cubecl;
 use burn::cubecl::cube;
 use burn::cubecl::prelude::*;
+use burn::cubecl::std::tensor::layout::linear::LinearView;
 
 use super::types::Vec3A;
 
@@ -134,9 +135,9 @@ pub fn sh_color_component(index: u32, r: f32, g: f32, b: f32) -> f32 {
 
 /// Read one coefficient (3 f32s) at the given f32-offset.
 #[cube]
-fn read_coeff(coeffs: &Tensor<f32>, base: u32) -> Vec3A {
+fn read_coeff(coeffs: &LinearView<'_, f32>, base: u32) -> Vec3A {
     let b = base as usize;
-    Vec3A::new(coeffs[b], coeffs[b + 1], coeffs[b + 2])
+    Vec3A::new(coeffs.read(b), coeffs.read(b + 1), coeffs.read(b + 2))
 }
 
 /// Write one coefficient gradient (3 f32s) at the given f32-offset.
@@ -156,7 +157,7 @@ fn write_coeff(v: &mut Tensor<f32>, base: u32, val: Vec3A) {
 /// kernel variant carries only the work for its actual SH degree.
 #[cube]
 pub fn sh_coeffs_to_color(
-    coeffs: &Tensor<f32>,
+    coeffs: &LinearView<'_, f32>,
     coeff_base: u32,
     #[comptime] degree: u32,
     v: Vec3A,
@@ -252,7 +253,7 @@ pub fn sh_coeffs_to_color(
 /// `sh_coeffs_to_color`'s structure.
 #[cube]
 pub fn sh_color_viewdir_vjp(
-    coeffs: &Tensor<f32>,
+    coeffs: &LinearView<'_, f32>,
     coeff_base: u32,
     #[comptime] degree: u32,
     v: Vec3A,

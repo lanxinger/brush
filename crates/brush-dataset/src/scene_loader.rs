@@ -72,8 +72,41 @@ pub enum SceneLoaderError {
     Closed,
 }
 
+/// Every producer derives the same permutation for a given (seed, epoch).
+/// Each takes its own positions in that order, even when it skips epochs.
+struct ViewOrder {
+    seed: u64,
+    epoch: Option<usize>,
+    order: Vec<usize>,
+}
+
+impl ViewOrder {
+    fn new(n_views: usize, seed: u64) -> Self {
+        Self {
+            seed,
+            epoch: None,
+            order: (0..n_views).collect(),
+        }
+    }
+
+    fn view_at(&mut self, n: usize) -> usize {
+        let (epoch, pos) = (n / self.order.len(), n % self.order.len());
+        if self.epoch != Some(epoch) {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(self.seed.wrapping_add(epoch as u64));
+            // Start from the identity so the result is independent of the previous epoch.
+            for (i, view) in self.order.iter_mut().enumerate() {
+                *view = i;
+            }
+            self.order.shuffle(&mut rng);
+            self.epoch = Some(epoch);
+        }
+        self.order[pos]
+    }
+}
+
 pub struct SceneLoader {
-    rx: mpsc::Receiver<Result<SceneBatch, SceneLoaderError>>,
+    receivers: Vec<mpsc::Receiver<Result<SceneBatch, SceneLoaderError>>>,
+    next: usize,
     // Owns the loader actor threads. Dropping cancels them; their
     // senders then drop, the channel closes, and `next_batch` returns.
     _actors: Vec<Actor>,
@@ -81,9 +114,13 @@ pub struct SceneLoader {
 
 impl SceneLoader {
     pub fn new(scene: &Scene, seed: u64, config: &LoadDatasetConfig) -> Self {
-        // Producers reserve a channel slot before decoding, so queued and
-        // in-flight work together stay within this prefetch target.
-        let (tx, rx) = mpsc::channel(PREFETCH_BATCHES);
+        if scene.views.is_empty() {
+            return Self {
+                receivers: vec![],
+                next: 0,
+                _actors: vec![],
+            };
+        }
 
         // Use up to one actor thread per producer so synchronous image decode
         // can actually run in parallel. When fewer CPU threads are available,
@@ -102,28 +139,35 @@ impl SceneLoader {
         let actors: Vec<Actor> = (0..n_actors)
             .map(|i| Actor::new(&format!("dataloader-{i}")))
             .collect();
+        let mut receivers = Vec::with_capacity(PREFETCH_BATCHES);
         for producer_idx in 0..PREFETCH_BATCHES {
             let views = views.clone();
             let cache = cache.clone();
             let load_locks = load_locks.clone();
-            let tx = tx.clone();
-            let task_seed = seed.wrapping_add(producer_idx as u64);
+            // Each producer reserves its only slot before decoding. Reading
+            // these slots in turn preserves the shuffle across cache hits
+            // and slow decodes while bounding queued + in-flight batches.
+            let (tx, rx) = mpsc::channel(1);
+            receivers.push(rx);
             actors[producer_idx % n_actors]
-                .run(move || run_loader(views, cache, load_locks, tx, task_seed))
+                .run(move || run_loader(views, cache, load_locks, tx, seed, producer_idx))
                 .detach();
         }
 
         Self {
-            rx,
+            receivers,
+            next: 0,
             _actors: actors,
         }
     }
 
     pub async fn next_batch(&mut self) -> Result<SceneBatch, SceneLoaderError> {
-        self.rx
-            .recv()
-            .await
-            .unwrap_or_else(|| Err(SceneLoaderError::Closed))
+        let Some(rx) = self.receivers.get_mut(self.next) else {
+            return Err(SceneLoaderError::EmptyScene);
+        };
+        let batch = rx.recv().await.ok_or(SceneLoaderError::Closed)?;
+        self.next = (self.next + 1) % self.receivers.len();
+        batch
     }
 }
 
@@ -141,23 +185,16 @@ async fn run_loader(
     load_locks: Arc<Vec<Mutex<()>>>,
     tx: mpsc::Sender<Result<SceneBatch, SceneLoaderError>>,
     seed: u64,
+    mut position: usize,
 ) {
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let mut shuffled: Vec<usize> = Vec::new();
-
+    let mut order = ViewOrder::new(views.len(), seed);
     loop {
         let Ok(permit) = tx.reserve().await else {
             break;
         };
 
-        if shuffled.is_empty() {
-            shuffled = (0..views.len()).collect();
-            shuffled.shuffle(&mut rng);
-        }
-        let Some(index) = shuffled.pop() else {
-            permit.send(Err(SceneLoaderError::EmptyScene));
-            return;
-        };
+        let index = order.view_at(position);
+        position = position.wrapping_add(PREFETCH_BATCHES);
         let view = &views[index];
 
         let cached = cache.lock().await.get(index);
@@ -167,7 +204,7 @@ async fn run_loader(
             // rather than a copy of the whole image.
             batch.as_ref().clone()
         } else {
-            // A shuffled producer may pick the same uncached view. Serialize
+            // Adjacent epochs may need the same uncached view. Serialize
             // only that view's miss and recheck the cache after waiting.
             let _load_guard = load_locks[index].lock().await;
             if let Some(batch) = cache.lock().await.get(index) {
@@ -215,13 +252,39 @@ async fn run_loader(
 /// into a staging buffer either way.
 fn share_packed(data: TensorData) -> TensorData {
     let (bytes, shape, dtype) = data.into_parts();
-    TensorData::from_bytes(bytes.shared(), shape, dtype)
+    TensorData::from_bytes(bytes.into_shared(), shape, dtype)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test(unsupported = test)]
+    fn tasks_share_one_epoch_order() {
+        const VIEWS: usize = 7;
+        // More tasks than views, so tasks skip epochs.
+        const TASKS: usize = 11;
+        let mut tasks: [_; TASKS] = std::array::from_fn(|_| ViewOrder::new(VIEWS, 42));
+        let drawn: Vec<usize> = (0..VIEWS * 20)
+            .map(|i| tasks[i % TASKS].view_at(i))
+            .collect();
+        for epoch in drawn.chunks(VIEWS) {
+            let mut seen = epoch.to_vec();
+            seen.sort_unstable();
+            assert_eq!(seen, (0..VIEWS).collect::<Vec<_>>());
+        }
+        assert_ne!(drawn[..VIEWS], drawn[VIEWS..2 * VIEWS]);
+
+        // Same seed, one task: identical order.
+        let mut single = ViewOrder::new(VIEWS, 42);
+        assert!(
+            drawn
+                .iter()
+                .enumerate()
+                .all(|(i, &view)| view == single.view_at(i))
+        );
+    }
 
     #[wasm_bindgen_test(unsupported = test)]
     fn loader_producers_are_bounded_by_prefetch_capacity() {
@@ -293,13 +356,41 @@ mod tests {
         let (tx, rx) = mpsc::channel(1);
         drop(tx);
         let mut loader = SceneLoader {
-            rx,
+            receivers: vec![rx],
+            next: 0,
             _actors: vec![],
         };
         assert!(matches!(
             loader.next_batch().await,
             Err(SceneLoaderError::Closed)
         ));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn loader_delivers_batches_in_seeded_order() {
+        use crate::scene::{LoadImage, SceneView};
+        use brush_render::camera::Camera;
+        use brush_vfs::BrushVfs;
+
+        let dir = tempfile::tempdir().unwrap();
+        image::RgbImage::new(4, 2)
+            .save(dir.path().join("view.png"))
+            .unwrap();
+        let vfs = Arc::new(BrushVfs::from_path(dir.path()).await.unwrap());
+        let scene = Scene::new(vec![
+            SceneView {
+                image: LoadImage::new(vfs, "view.png".into(), None, 1920, None, false),
+                camera: Camera::default(),
+            };
+            7
+        ]);
+        let mut loader = SceneLoader::new(&scene, u64::MAX, &config());
+        let mut order = ViewOrder::new(scene.views.len(), u64::MAX);
+        for i in 0..scene.views.len() * 4 {
+            let batch = loader.next_batch().await.expect("batch");
+            assert_eq!(batch.view_index, order.view_at(i));
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]

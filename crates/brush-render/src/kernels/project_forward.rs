@@ -14,15 +14,16 @@ use crate::kernels::camera_model::{CameraModel, project};
 use burn::cubecl;
 use burn::cubecl::cube;
 use burn::cubecl::prelude::*;
+use burn::cubecl::std::tensor::layout::linear::LinearView;
 
 pub const WG_SIZE: u32 = 256;
 
-#[cube(launch)]
+#[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub fn project_forward_kernel(
-    transforms: &Tensor<f32>,
-    raw_opacities: &Tensor<f32>,
-    min_scale: &Tensor<f32>,
+    transforms: &LinearView<'_, f32>,
+    raw_opacities: &LinearView<'_, f32>,
+    min_scale: &LinearView<'_, f32>,
     global_from_compact_gid: &mut Tensor<u32>,
     compact_from_global: &mut Tensor<u32>,
     opacities: &mut Tensor<f32>,
@@ -86,7 +87,7 @@ pub fn project_forward_kernel(
         terminate!();
     }
 
-    let raw_opac = raw_opacities[global_gid as usize];
+    let raw_opac = raw_opacities.read(global_gid as usize);
     if !is_finite_f32(raw_opac) {
         terminate!();
     }
@@ -159,7 +160,12 @@ pub fn project_forward_kernel(
     );
 
     intersect_counts[global_gid as usize] = num_tiles_hit;
-    Atomic::fetch_add(&num_intersections[0], num_tiles_hit);
+    // The host allocates the map output from this count. Record a wrap
+    // before a truncated total can reach the unchecked prefix-sum writes.
+    let previous = Atomic::fetch_add(&num_intersections[0], num_tiles_hit);
+    if previous > 0xFFFF_FFFFu32 - num_tiles_hit {
+        Atomic::store(&num_intersections[1], 1u32);
+    }
 
     // Screen-space radius (pixels) for the small-splat prior.
     max_radius[global_gid as usize] = f32::max(ex / img_w_f, ey / img_h_f);

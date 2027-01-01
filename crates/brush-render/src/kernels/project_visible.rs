@@ -11,6 +11,7 @@ use crate::kernels::camera_model::{CameraModel, project};
 use burn::cubecl;
 use burn::cubecl::cube;
 use burn::cubecl::prelude::*;
+use burn::cubecl::std::tensor::layout::linear::LinearView;
 
 pub const WG_SIZE: u32 = 256;
 
@@ -19,12 +20,12 @@ pub const WG_SIZE: u32 = 256;
 // `semicolon_if_nothing_returned`. False positive — the macro already provides
 // the semicolon. Silence here rather than in the kernel body.
 #[allow(clippy::semicolon_if_nothing_returned)]
-#[cube(launch)]
+#[cube(launch_unchecked)]
 pub fn project_visible_kernel(
-    transforms: &Tensor<f32>,
-    coeffs: &Tensor<f32>,
-    raw_opacities: &Tensor<f32>,
-    min_scale: &Tensor<f32>,
+    transforms: &LinearView<'_, f32>,
+    coeffs: &LinearView<'_, f32>,
+    raw_opacities: &LinearView<'_, f32>,
+    min_scale: &LinearView<'_, f32>,
     global_from_compact_gid: &Tensor<u32>,
     compact_from_global: &mut Tensor<u32>,
     projected: &mut Tensor<f32>,
@@ -50,12 +51,16 @@ pub fn project_visible_kernel(
 
     // means(3) + quats(4) + log_scales(3)
     let base = (global_gid * 10u32) as usize;
-    let mean = Vec3A::new(transforms[base], transforms[base + 1], transforms[base + 2]);
+    let mean = Vec3A::new(
+        transforms.read(base),
+        transforms.read(base + 1),
+        transforms.read(base + 2),
+    );
     let scale = read_scale(transforms, base, u.log_scale_offset);
     let quat_unorm = read_quat_unorm(transforms, base);
     let quat = quat_unorm.normalize();
 
-    let opac_sig = sigmoid(raw_opacities[global_gid as usize]);
+    let opac_sig = sigmoid(raw_opacities.read(global_gid as usize));
     let floor = apply_scale_floor(
         scale,
         opac_sig,

@@ -769,13 +769,13 @@ impl SplatTrainer {
         global_iter: u32,
         phase_iter: u32,
         phase_total: u32,
-        splats: Splats,
+        mut splats: Splats,
     ) -> (Splats, RefineStats) {
-        // Keep the floor auxiliary while prune decisions are made so effective
-        // scales/opacities remain visible. It is cleared immediately before
-        // canonical parameters change and replaced after positions/count are
-        // final; baking here would accumulate the filter at every refinement
-        // and leave Adam moments inconsistent with the rewritten parameters.
+        // Prune on the filtered values, then use raw parameters for all
+        // replacement and splitting. Baking the floor into them here would
+        // compound the filter each time we refresh it after refinement.
+        let (opacities, scales) = (splats.opacities(), splats.scales());
+        splats.min_scale = None;
         let device = splats.device();
 
         let refiner = self
@@ -831,8 +831,7 @@ impl SplatTrainer {
             .optim
             .take()
             .expect("Can only refine after optimizer is initialized");
-        let alpha_mask = splats.opacities().lower_elem(MIN_OPACITY);
-        let scales = splats.scales();
+        let alpha_mask = opacities.lower_elem(MIN_OPACITY);
 
         // Note: we do NOT cull on a minimum scale. A genuinely flat splat
         // (a thin "pancake" representing a surface) legitimately has a tiny
@@ -1019,11 +1018,6 @@ impl SplatTrainer {
     ) -> Splats {
         let refine_count = split_inds.len();
 
-        // From this point on we mutate canonical parameters and may change
-        // cardinality. The old floor is camera-derived auxiliary state; drop
-        // it without folding it into parameters, then recompute it at the end.
-        splats.min_scale = None;
-
         if refine_count > 0 {
             let refine_inds = Tensor::from_data(
                 TensorData::new(split_inds.into_iter().collect::<Vec<_>>(), [refine_count]),
@@ -1205,9 +1199,6 @@ async fn prune_points(
         // Splat params + optimizer state share the autodiff device, but the
         // refiner runs on the inner device — give `keep()` an inner copy.
         let inner_valid_inds = valid_inds.clone().without_autodiff();
-        if let Some(floor) = splats.min_scale.take() {
-            splats.min_scale = Some(floor.select(0, inner_valid_inds.clone()));
-        }
         splats = map_splats_and_opt(
             splats,
             optim,

@@ -10,7 +10,7 @@ use burn::cubecl::features::Plane;
 use burn::{
     Tensor,
     backend::{
-        Backend, Dispatch, DispatchTensor, DispatchTensorKind, ExtensionType, TensorMetadata,
+        Backend, Dispatch, DispatchAutodiffContext, DispatchTensor, ExtensionType, TensorMetadata,
         ops::IntTensorOps,
         tensor::{FloatTensor, IntTensor},
     },
@@ -128,8 +128,11 @@ pub(crate) fn sparse_sh_adam(
     config: ShAdamConfig,
 ) -> (Tensor<3>, Tensor<3>, Tensor<3>) {
     fn require_inner(name: &str, tensor: &DispatchTensor) {
-        assert!(
-            !matches!(&tensor.kind, DispatchTensorKind::Autodiff(_)),
+        // Integer tensors carry their autodiff association in the context
+        // even though only floats can have an autodiff primitive.
+        assert_eq!(
+            tensor.autodiff,
+            DispatchAutodiffContext::Disabled,
             "sparse SH Adam {name} must be on the inner backend"
         );
     }

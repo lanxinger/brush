@@ -18,6 +18,7 @@ use wasm_bindgen_test::wasm_bindgen_test;
 
 mod projection;
 mod raster_oracle;
+mod thin_prism_fisheye;
 mod tile_intersect;
 
 #[cfg(target_family = "wasm")]
@@ -26,7 +27,7 @@ wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn shader_compiler_matches_native_msl_feature() {
-    let device = burn_cubecl::CubeDevice::Wgpu(brush_cube::test_helpers::test_device().await);
+    let device = brush_cube::test_helpers::test_device().await;
     let client = device.client();
     let expected = if cfg!(feature = "native-msl") {
         "wgpu<msl>"
@@ -661,7 +662,7 @@ async fn render_empty_primitives(
     background: Vec3,
     pass: RasterPass,
 ) -> RenderOutput<MainBackendBase> {
-    let device = burn_cubecl::CubeDevice::Wgpu(brush_cube::test_helpers::test_device().await);
+    let device = brush_cube::test_helpers::test_device().await;
     let empty = || create_tensor_from_slice::<f32>(&[], &device, DType::F32);
     let transforms = MainBackendBase::float_reshape(empty(), Shape::new([0, 10]));
     let sh_coeffs = MainBackendBase::float_reshape(empty(), Shape::new([0, 1, 3]));

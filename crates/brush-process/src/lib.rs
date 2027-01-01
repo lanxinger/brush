@@ -17,16 +17,18 @@ pub fn default_device() -> ProcessDevice {
         .unwrap_or_else(unregistered_default_device)
 }
 
-/// Training runs on wgpu by default. Set to `auto` (or `metal`) to let `CubeCL`
+/// Standard builds use wgpu by default. Set to `auto` (or `metal`) to let `CubeCL`
 /// pick instead, which on macOS is its native Metal runtime when the GPU
 /// supports Metal 3. With the fork's native-MSL preset, wgpu matched it on a
 /// real capture and was faster on small scenes.
 pub const RUNTIME_ENV: &str = "BRUSH_RUNTIME";
 
-/// wgpu, unless [`RUNTIME_ENV`] asks for `CubeCL`'s choice: on macOS the
-/// native Metal runtime if the GPU supports it, else wgpu.
+/// CUDA builds respect `BRUSH_BACKEND=wgpu`. Other builds allow opting
+/// into native Metal on macOS via [`RUNTIME_ENV`].
 fn unregistered_default_device() -> ProcessDevice {
-    if cfg!(target_os = "macos")
+    if cfg!(feature = "cuda") {
+        brush_cube::default_device()
+    } else if cfg!(target_os = "macos")
         && cubecl_runtime_requested(std::env::var(RUNTIME_ENV).ok().as_deref())
     {
         burn::cubecl::Device::default().into()
@@ -97,8 +99,8 @@ fn burn_options() -> RuntimeOptions {
 ///
 /// Its own device, separate from anything the viewer owns, so training never
 /// contends with GUI work on the same queue. wgpu needs an explicit setup so
-/// the adapter and limits are chosen before any kernel runs; the native Metal
-/// runtime, when [`RUNTIME_ENV`] selects it, configures itself on first use.
+/// the adapter and limits are chosen before any kernel runs. The native Metal
+/// and CUDA runtimes configure themselves on first use.
 async fn open_device() -> RegisteredDevice {
     let started = web_time::Instant::now();
     log::info!("GPU initialization started");
@@ -274,10 +276,10 @@ pub fn device_memory_usage(device: &ProcessDevice) -> Option<burn::cubecl::Memor
         .measure_memory()
         .map(|report| report.usage)
         .map(|usage| burn::cubecl::MemoryUsage {
-            number_allocs: usage.number_allocs,
-            bytes_in_use: usage.bytes_in_use,
-            bytes_padding: usage.bytes_padding,
-            bytes_reserved: usage.bytes_reserved,
+            allocation_count: usage.number_allocs,
+            in_use_bytes: usage.bytes_in_use,
+            padding_bytes: usage.bytes_padding,
+            reserved_bytes: usage.bytes_reserved,
         })
 }
 

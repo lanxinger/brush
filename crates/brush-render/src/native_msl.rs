@@ -47,8 +47,9 @@ fn resolve_option(
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
-const fn preset_enabled_by_default() -> bool {
+/// Whether this renderer was built with native MSL for Apple Silicon.
+/// Cargo can enable the renderer feature through any workspace dependency.
+pub const fn is_apple_silicon_msl_build() -> bool {
     cfg!(all(
         feature = "native-msl",
         target_os = "macos",
@@ -66,7 +67,7 @@ const fn preset_enabled_by_default() -> bool {
 pub fn preset_requested() -> bool {
     match std::env::var_os(PRESET_ENV) {
         Some(value) => value_enabled(&value),
-        None => preset_enabled_by_default(),
+        None => is_apple_silicon_msl_build(),
     }
 }
 

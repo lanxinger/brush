@@ -247,8 +247,7 @@ mod tests {
     use super::*;
     use rand::{SeedableRng, rngs::StdRng};
 
-    #[cfg(not(target_family = "wasm"))]
-    #[tokio::test]
+    #[wasm_bindgen_test::wasm_bindgen_test(unsupported = tokio::test)]
     async fn random_splats_lie_inside_camera_frustums() {
         use brush_render::kernels::camera_model::CameraModel;
         use glam::{Quat, Vec2};

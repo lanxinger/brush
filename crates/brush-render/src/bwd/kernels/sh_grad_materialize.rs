@@ -6,6 +6,7 @@ use crate::kernels::types::ProjectUniforms;
 use burn::cubecl;
 use burn::cubecl::cube;
 use burn::cubecl::prelude::*;
+use burn::cubecl::std::tensor::layout::linear::LinearView;
 
 pub const PLANE_SIZE: u32 = 32;
 pub const WG_SIZE: u32 = 256;
@@ -13,9 +14,9 @@ pub const SPLATS_PER_WG: u32 = WG_SIZE / PLANE_SIZE;
 
 #[cube(launch)]
 pub fn materialize_sh_grad_kernel(
-    transforms: &Tensor<f32>,
+    transforms: &LinearView<'_, f32>,
     global_from_compact_gid: &Tensor<u32>,
-    v_combined: &Tensor<f32>,
+    v_combined: &LinearView<'_, f32>,
     v_coeffs: &mut Tensor<f32>,
     u: ProjectUniforms,
     #[comptime] sh_degree: u32,
@@ -51,17 +52,17 @@ pub fn materialize_sh_grad_kernel(
     let transform_base = (global_gid * 10u32) as usize;
     let grad_base = (compact_gid * 10u32) as usize;
     if lane == 0u32 {
-        field = transforms[transform_base];
+        field = transforms.read(transform_base);
     } else if lane == 1u32 {
-        field = transforms[transform_base + 1];
+        field = transforms.read(transform_base + 1);
     } else if lane == 2u32 {
-        field = transforms[transform_base + 2];
+        field = transforms.read(transform_base + 2);
     } else if lane == 3u32 {
-        field = v_combined[grad_base + 5];
+        field = v_combined.read(grad_base + 5);
     } else if lane == 4u32 {
-        field = v_combined[grad_base + 6];
+        field = v_combined.read(grad_base + 6);
     } else if lane == 5u32 {
-        field = v_combined[grad_base + 7];
+        field = v_combined.read(grad_base + 7);
     }
     let mean_x = plane_broadcast(field, 0u32);
     let mean_y = plane_broadcast(field, 1u32);

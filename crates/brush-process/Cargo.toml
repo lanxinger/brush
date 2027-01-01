@@ -14,8 +14,10 @@ native-msl = [
     "brush-render/native-msl",
     "brush-train/native-msl",
 ]
+cuda = ["brush-cube/cuda"]
 
 [dependencies]
+brush-cube.path = "../brush-cube"
 brush-render.path = "../brush-render"
 brush-vfs.path = "../brush-vfs"
 brush-serde.path = "../brush-serde"

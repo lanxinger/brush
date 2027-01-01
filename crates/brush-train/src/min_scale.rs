@@ -2,13 +2,14 @@
 
 use brush_cube::MainBackendBase;
 use burn::cubecl;
+use burn::cubecl::std::tensor::layout::linear::LinearView;
 use burn::cubecl::{CubeDim, cube, prelude::*};
 use burn::{
     Tensor as BurnTensor,
     backend::{Backend, Dispatch, TensorMetadata, tensor::FloatTensor},
     tensor::{DType, Shape, TensorData},
 };
-use burn_cubecl::{fusion::FusionCubeRuntime, kernel::into_contiguous, tensor::CubeTensor};
+use burn_cubecl::{fusion::FusionCubeRuntime, tensor::CubeTensor};
 use burn_fusion::custom::{CustomOpIr, HandleContainer, OperationIr, OperationOutput, TensorIr};
 use burn_fusion::{
     Fusion, FusionHandle,
@@ -17,10 +18,10 @@ use burn_fusion::{
 
 const WORKGROUP_SIZE: u32 = 256;
 
-#[cube(launch)]
+#[cube(launch_unchecked)]
 fn min_scale_kernel(
-    means: &Tensor<f32>,
-    cameras: &Tensor<f32>,
+    means: &LinearView<'_, f32>,
+    cameras: &LinearView<'_, f32>,
     output: &mut Tensor<f32>,
     num_splats: u32,
     num_cameras: u32,
@@ -32,22 +33,22 @@ fn min_scale_kernel(
     }
 
     let mean_base = (splat * 3u32) as usize;
-    let mx = means[mean_base];
-    let my = means[mean_base + 1];
-    let mz = means[mean_base + 2];
+    let mx = means.read(mean_base);
+    let my = means.read(mean_base + 1);
+    let mz = means.read(mean_base + 2);
 
-    let dx0 = mx - cameras[0];
-    let dy0 = my - cameras[1];
-    let dz0 = mz - cameras[2];
-    let focal0 = f32::max(cameras[3], 1e-6f32);
+    let dx0 = mx - cameras.read(0);
+    let dy0 = my - cameras.read(1);
+    let dz0 = mz - cameras.read(2);
+    let focal0 = f32::max(cameras.read(3), 1e-6f32);
     let mut min_ratio = f32::sqrt(dx0 * dx0 + dy0 * dy0 + dz0 * dz0) / focal0;
 
     for camera in 1u32..num_cameras {
         let base = (camera * 4u32) as usize;
-        let dx = mx - cameras[base];
-        let dy = my - cameras[base + 1];
-        let dz = mz - cameras[base + 2];
-        let focal = f32::max(cameras[base + 3], 1e-6f32);
+        let dx = mx - cameras.read(base);
+        let dy = my - cameras.read(base + 1);
+        let dz = mz - cameras.read(base + 2);
+        let focal = f32::max(cameras.read(base + 3), 1e-6f32);
         let ratio = f32::sqrt(dx * dx + dy * dy + dz * dz) / focal;
         min_ratio = f32::min(min_ratio, ratio);
     }
@@ -114,8 +115,8 @@ impl MinScaleOps for MainBackendBase {
         factor_sqrt: f32,
     ) -> FloatTensor<Self> {
         means.assert_is_on_same_device(&cameras);
-        let means = into_contiguous(means);
-        let cameras = into_contiguous(cameras);
+        assert_eq!(means.dtype, DType::F32, "min-scale means must be f32");
+        assert_eq!(cameras.dtype, DType::F32, "min-scale cameras must be f32");
         let means_shape = means.shape();
         let camera_shape = cameras.shape();
         let means_dims = means_shape.as_slice();
@@ -125,26 +126,32 @@ impl MinScaleOps for MainBackendBase {
         assert_eq!(camera_dims.len(), 2, "min-scale cameras must be [V, 4]");
         assert_eq!(camera_dims[1], 4, "min-scale cameras must be XYZ+focal");
         assert!(camera_dims[0] > 0, "min-scale requires at least one camera");
+        assert!(
+            u32::try_from(means_shape.num_elements()).is_ok()
+                && u32::try_from(camera_shape.num_elements()).is_ok(),
+            "min-scale flattened indices must fit in u32"
+        );
 
         let num_splats = u32::try_from(means_dims[0]).expect("splat count exceeds u32");
         let num_cameras = u32::try_from(camera_dims[0]).expect("camera count exceeds u32");
         let output = empty_output(&means, means_dims[0]);
         let client = means.client.clone();
-        min_scale_kernel::launch(
-            &client,
-            burn::cubecl::calculate_cube_count_elemwise(
+        let cube_dim = CubeDim::new_1d(WORKGROUP_SIZE);
+        // SAFETY: Each active thread reads one XYZ row, iterates over the
+        // checked non-empty camera rows, and writes its one output element.
+        unsafe {
+            min_scale_kernel::launch_unchecked(
                 &client,
-                num_splats as usize,
-                burn::cubecl::CubeDim::new_1d(WORKGROUP_SIZE),
-            ),
-            CubeDim::new_1d(WORKGROUP_SIZE),
-            means.into_tensor_arg(),
-            cameras.into_tensor_arg(),
-            output.clone().into_tensor_arg(),
-            num_splats,
-            num_cameras,
-            factor_sqrt,
-        );
+                burn::cubecl::calculate_cube_count_elemwise(&client, num_splats as usize, cube_dim),
+                cube_dim,
+                means.into_linear_view(),
+                cameras.into_linear_view(),
+                output.clone().into_tensor_arg(),
+                num_splats,
+                num_cameras,
+                factor_sqrt,
+            );
+        }
         output
     }
 }
@@ -208,10 +215,12 @@ mod tests {
     #[tokio::test]
     async fn gpu_min_scale_matches_reference() {
         let device: burn::tensor::Device = brush_cube::test_helpers::test_device().await.into();
+        // Read a non-contiguous view, like the means sliced from transforms.
         let means = BurnTensor::<2>::from_data(
-            TensorData::new(vec![0.0, 0.0, 0.0, 3.0, 4.0, 0.0, -2.0, 0.0, 0.0], [3, 3]),
+            TensorData::new(vec![0.0, 3.0, -2.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0], [3, 3]),
             &device,
-        );
+        )
+        .swap_dims(0, 1);
         let cameras = [
             (glam::Vec3::new(0.0, 0.0, 10.0), 100.0),
             (glam::Vec3::new(1.0, 0.0, 0.0), 20.0),

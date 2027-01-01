@@ -67,7 +67,7 @@ https://github.com/user-attachments/assets/f679fec0-935d-4dd2-87e1-c301db9cdc2c
 While training, additional data can be visualized with the excellent [rerun](https://rerun.io/). To install rerun on your machine, please follow their [instructions](https://rerun.io/docs/getting-started/installing-viewer). Open the ./brush_blueprint.rbl in the viewer for best results.
 
 ## Building Brush
-First install Rust 1.100+. You can run tests with `cargo test --all`. Brush uses the wonderful [rerun](https://rerun.io/) for additional visualizations while training, run `cargo install rerun-cli` if you want to use it.
+First install Rust 1.101+. You can run tests with `cargo test --all`. Brush uses the wonderful [rerun](https://rerun.io/) for additional visualizations while training, run `cargo install rerun-cli` if you want to use it.
 
 ### Windows/macOS/Linux
 Use `cargo run --release` from the workspace root to make an optimized build. Use `cargo run` to run a debug build.
@@ -95,6 +95,11 @@ the feature continues to use WGSL. The compiler choice applies to the whole
 binary, so compare WGSL and MSL with separate builds.
 
 Training runs on wgpu by default, using the compiler selected at build time.
+On NVIDIA systems with the CUDA toolkit and driver installed, build the desktop
+app or `brush-cli` with `--features cuda` to try the experimental CUDA training
+backend. These builds prefer CUDA. Set `BRUSH_BACKEND=wgpu` to switch back
+without rebuilding. The viewer and host-provided wgpu devices stay on wgpu.
+
 Upstream Brush trains on CubeCL's native Metal runtime on macOS instead. With
 this fork's optimizations the two matched on Mip-NeRF 360 garden, and native
 Metal was slower on small scenes (see
@@ -102,7 +107,7 @@ Metal was slower on small scenes (see
 `BRUSH_RUNTIME=auto` (or `metal`). CubeCL then uses native Metal when the GPU
 supports Metal 3, and wgpu otherwise. Native Metal always compiles MSL, so
 there the `native-msl` feature only gates the training optimizations described
-below. The viewer and other platforms stay on wgpu.
+below.
 
 ```sh
 BRUSH_RUNTIME=auto ./target/release/brush

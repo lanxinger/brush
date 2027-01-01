@@ -16,11 +16,6 @@ pub async fn decimate_to_count(mut splats: Splats, scores: &[f32], target_count:
         return splats;
     }
 
-    // The floor is camera-derived auxiliary state. Drop it without rewriting
-    // the canonical scale/opacity parameters; the caller attaches a freshly
-    // computed floor for the target LOD camera scale after selecting rows.
-    splats.min_scale = None;
-
     let mut indexed: Vec<(usize, f32)> = scores.iter().copied().enumerate().collect();
     indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
@@ -40,6 +35,10 @@ pub async fn decimate_to_count(mut splats: Splats, scores: &[f32], target_count:
     splats.raw_opacities = splats
         .raw_opacities
         .map(|o| o.select(0, keep_tensor.clone()));
+    // The 3D-filter floor is per splat, so it has to follow the kept rows.
+    splats.min_scale = splats
+        .min_scale
+        .map(|f| f.select(0, keep_tensor.without_autodiff()));
 
     splats
 }
@@ -153,7 +152,7 @@ mod tests {
     use wasm_bindgen_test::wasm_bindgen_test;
 
     #[wasm_bindgen_test(unsupported = tokio::test)]
-    async fn decimation_clears_old_floor_without_accumulating_it() {
+    async fn decimation_keeps_floor_aligned_without_accumulating_it() {
         let device: Device = brush_cube::test_helpers::test_device().await.into();
         let splats = Splats::from_raw(
             vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0],
@@ -166,12 +165,19 @@ mod tests {
         )
         .with_min_scale(Tensor::<1>::from_floats([0.1, 0.2, 0.3], &device));
 
-        let decimated = decimate_to_count(splats, &[0.1, 0.9, 0.8], 2).await;
+        let decimated = decimate_to_count(splats, &[0.1, 0.8, 0.9], 2).await;
         assert_eq!(decimated.num_splats(), 2);
-        assert!(
-            decimated.min_scale.is_none(),
-            "decimation must not retain the old-N floor"
-        );
+        assert_eq!(decimated.scales().dims(), [2, 3]);
+        let floor = decimated
+            .min_scale
+            .clone()
+            .expect("floor should be kept")
+            .into_data_async()
+            .await
+            .expect("floor readback")
+            .try_into_vec::<f32>()
+            .expect("f32 floor");
+        assert_eq!(floor, [0.3, 0.2]);
 
         let refreshed = decimated.with_min_scale(Tensor::<1>::from_floats([0.4, 0.5], &device));
         let scales: Vec<f32> = refreshed

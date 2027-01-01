@@ -2,8 +2,7 @@
 
 use brush_cube::{MainBackend, MainBackendBase};
 use burn::backend::{
-    Autodiff, BackendTensor, DispatchAutodiffContext, DispatchTensor, DispatchTensorKind,
-    GradientCheckpointingStrategy,
+    Autodiff, BackendTensor, Dispatch, DispatchAutodiffContext, DispatchTensor, DispatchTensorKind,
     tensor::{FloatTensor, IntTensor},
 };
 use burn::tensor::{Int, Tensor};
@@ -19,9 +18,9 @@ use crate::{
     render_aux::RenderOutput,
 };
 
-/// Inner Cube autodiff backend.
-/// Used as the primitive backend for autodiff `Tensor<D>` operations.
-pub type AutodiffMain = Autodiff<MainBackend>;
+/// Burn records autodiff operations over dispatch tensors. The inner
+/// dispatcher selects the concrete Cube runtime for each operation.
+pub type AutodiffMain = Autodiff<Dispatch>;
 
 // ---------------------------------------------------------------------------
 // `Tensor<D>` ↔ backend-level primitive bridges.
@@ -77,32 +76,16 @@ pub fn wrap_wgpu_int<const D: usize>(t: IntTensor<MainBackend>) -> Tensor<D, Int
     })
 }
 
-/// Extract the inner `AutodiffTensor<MainBackend>` from a `Tensor<D>` on an
-/// autodiff-enabled Wgpu device. Panics on any other shape.
+/// Extract the tracked dispatch tensor, preserving its graph node.
 pub fn unwrap_ad_wgpu_float<const D: usize>(t: Tensor<D>) -> FloatTensor<AutodiffMain> {
-    let prim: DispatchTensor = t.into_dispatch();
-    match prim.kind {
-        DispatchTensorKind::Autodiff(inner) => match *inner {
-            backend_kind!(BackendTensor::Autodiff(t)) => t,
-            other => panic!(
-                "autodiff inner kind is not Wgpu: {:?}",
-                std::mem::discriminant(&other)
-            ),
-        },
-        other => panic!(
-            "expected autodiff-enabled tensor; got: {:?}",
-            std::mem::discriminant(&other)
-        ),
-    }
+    t.try_into_primitive::<AutodiffMain>()
+        .expect("expected an autodiff-enabled tensor")
 }
 
 /// Inverse of [`unwrap_ad_wgpu_float`]: wraps an autodiff tensor as a
 /// user-facing `Tensor<D>` on the autodiff device.
 pub fn wrap_ad_wgpu_float<const D: usize>(t: FloatTensor<AutodiffMain>) -> Tensor<D> {
-    Tensor::from_dispatch(DispatchTensor {
-        kind: DispatchTensorKind::Autodiff(Box::new(backend_kind!(BackendTensor::Autodiff(t)))),
-        autodiff: DispatchAutodiffContext::Enabled(GradientCheckpointingStrategy::Disabled),
-    })
+    Tensor::from_primitive::<AutodiffMain>(t)
 }
 
 /// Remove autodiff association while preserving the tensor's device.

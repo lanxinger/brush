@@ -35,7 +35,7 @@ use burn::{
     },
     tensor::{DType, Int, Shape, Tensor},
 };
-use burn_cubecl::{CubeBackend, kernel::into_contiguous, tensor::CubeTensor};
+use burn_cubecl::{CubeBackend, ops::numeric::zeros, tensor::CubeTensor};
 use burn_fusion::Fusion;
 use glam::Vec3;
 
@@ -76,6 +76,7 @@ mod kernels {
     use burn::cubecl::frontend::CompilationArg;
     use burn::cubecl::frontend::IndexMutExpand;
     use burn::cubecl::prelude::*;
+    use burn::cubecl::std::tensor::layout::linear::{LinearView, LinearViewMut};
 
     /// 11-tap Gaussian weights at sigma = 1.5, normalised to sum to 1.
     /// Called from `comptime!` so it runs once per kernel build, baking each
@@ -127,7 +128,7 @@ mod kernels {
     /// `c` is always in-bounds.
     #[cube]
     fn read_pred<F: Float>(
-        pred: &Tensor<F>,
+        pred: &LinearView<'_, F>,
         c: u32,
         y: u32,
         x: u32,
@@ -135,7 +136,7 @@ mod kernels {
         cn: u32,
         w: u32,
     ) -> F {
-        let v = pred[((y * w + x) * cn + c) as usize];
+        let v = pred.read(((y * w + x) * cn + c) as usize);
         select(oob, F::cast_from(0.0_f32), v)
     }
 
@@ -180,7 +181,7 @@ mod kernels {
     #[cube]
     #[allow(clippy::too_many_arguments)]
     fn chain_at<F: Float>(
-        dl_dpartials: &Tensor<F>,
+        dl_dpartials: &LinearView<'_, F>,
         c: u32,
         y: u32,
         x: u32,
@@ -189,7 +190,7 @@ mod kernels {
         weight: F,
     ) -> F {
         let tile = (y / BLOCK_Y) * tiles_x(w) + x / BLOCK_X;
-        dl_dpartials[(c * num_tiles(h, w) + tile) as usize] * weight
+        dl_dpartials.read((c * num_tiles(h, w) + tile) as usize) * weight
     }
 
     #[cube]
@@ -214,7 +215,7 @@ mod kernels {
     /// cache is `SoA` `[partial=3, rgb=3, H, W]`, flattened as `[9, H, W]`.
     #[cube]
     fn read_saved_partial<F: Float>(
-        partials: &Tensor<F>,
+        partials: &LinearView<'_, F>,
         partial: u32,
         c: u32,
         y: u32,
@@ -224,7 +225,7 @@ mod kernels {
         w: u32,
     ) -> F {
         let idx = (((partial * 3u32 + c) * h + y) * w + x) as usize;
-        select(oob, F::cast_from(0.0_f32), partials[idx])
+        select(oob, F::cast_from(0.0_f32), partials.read(idx))
     }
 
     /// Read one `[r8 g8 b8 a8]`-packed pixel from `gt_packed`. Returns the
@@ -235,14 +236,14 @@ mod kernels {
     /// branch before a workgroup barrier.
     #[cube]
     fn read_gt<F: Float>(
-        gt_packed: &Tensor<u32>,
+        gt_packed: &LinearView<'_, u32>,
         c: u32,
         y: u32,
         x: u32,
         oob: bool,
         w: u32,
     ) -> (F, F) {
-        let val = gt_packed[(y * w + x) as usize];
+        let val = gt_packed.read((y * w + x) as usize);
         let byte_c = f32::cast_from((val >> (c * 8u32)) & 0xffu32);
         let byte_a = f32::cast_from((val >> 24u32) & 0xffu32);
         let zero = F::cast_from(0.0_f32);
@@ -252,6 +253,7 @@ mod kernels {
     }
 
     /// Map a tile-local position offset by `halo` to global image coords.
+    /// Out-of-bounds positions map to `(0, 0)`, so they stay safe to read.
     #[cube]
     fn coords(
         tile_y0: u32,
@@ -264,11 +266,13 @@ mod kernels {
     ) -> (u32, u32, bool) {
         let total_y = tile_y0 + local_y;
         let total_x = tile_x0 + local_x;
-        let oob_under = total_y < halo || total_x < halo;
+        // Positions before the image wrap around to huge values, so this
+        // catches both sides.
+        let gy = total_y - halo;
+        let gx = total_x - halo;
+        let oob = gy >= h || gx >= w;
         let zero = u32::cast_from(0u32);
-        let gy = select(oob_under, zero, total_y - halo);
-        let gx = select(oob_under, zero, total_x - halo);
-        (gy, gx, oob_under || gy >= h || gx >= w)
+        (select(oob, zero, gy), select(oob, zero, gx), oob)
     }
 
     #[cube]
@@ -287,11 +291,11 @@ mod kernels {
     ///   zero bg make the math a no-op so callers gate it off to skip the work.
     /// - `mask`: multiply the loss-map output by `gt.a` per pixel.
     #[allow(clippy::assign_op_pattern, clippy::fn_params_excessive_bools)]
-    #[cube(launch)]
+    #[cube(launch_unchecked)]
     pub fn image_loss_forward_kernel<F: Float>(
-        pred: &Tensor<F>,
-        gt_packed: &Tensor<u32>,
-        loss_map: &mut Tensor<F>,
+        pred: &LinearView<'_, F>,
+        gt_packed: &LinearView<'_, u32>,
+        loss_map: &mut LinearViewMut<'_, F>,
         partials: &mut Tensor<F>,
         saved_partials: ComptimeOption<&mut Tensor<F>>,
         h: u32,
@@ -324,7 +328,7 @@ mod kernels {
             if in_bounds {
                 let idx = ((pix_y * w + pix_x) * cn + 3u32) as usize;
                 let (_, gt_a) = read_gt::<F>(gt_packed, 0u32, pix_y, pix_x, false, w);
-                v = F::abs(pred[idx] - gt_a);
+                v = F::abs(pred.read(idx) - gt_a);
                 if mask {
                     v = v * gt_a;
                 }
@@ -336,7 +340,7 @@ mod kernels {
                         total * F::cast_from(alpha_weight);
                 }
             } else if in_bounds {
-                loss_map[((pix_y * w + pix_x) * cn + 3u32) as usize] = v;
+                loss_map.write(((pix_y * w + pix_x) * cn + 3u32) as usize, v);
             }
             terminate!();
         }
@@ -358,7 +362,7 @@ mod kernels {
                 } else {
                     gt_c
                 };
-                value = F::cast_from(l1_weight) * F::abs(pred[idx] - gt_eff);
+                value = F::cast_from(l1_weight) * F::abs(pred.read(idx) - gt_eff);
                 if mask {
                     value = value * gt_a;
                 }
@@ -370,7 +374,7 @@ mod kernels {
                         total * F::cast_from(rgb_weight);
                 }
             } else if in_bounds {
-                loss_map[((pix_y * w + pix_x) * cn + c) as usize] = value;
+                loss_map.write(((pix_y * w + pix_x) * cn + c) as usize, value);
             }
             terminate!();
         }
@@ -537,18 +541,18 @@ mod kernels {
                     total * F::cast_from(rgb_weight);
             }
         } else if in_bounds {
-            loss_map[((pix_y * w + pix_x) * cn + c) as usize] = loss_out;
+            loss_map.write(((pix_y * w + pix_x) * cn + c) as usize, loss_out);
         }
     }
 
     /// Backward with adaptive tiles and optional saved SSIM partials.
     #[allow(clippy::assign_op_pattern, clippy::fn_params_excessive_bools)]
-    #[cube(launch)]
+    #[cube(launch_unchecked)]
     pub fn image_loss_backward_kernel<F: Float>(
-        pred: &Tensor<F>,
-        gt_packed: &Tensor<u32>,
-        dl_dpartials: &Tensor<F>,
-        saved_partials: ComptimeOption<&Tensor<F>>,
+        pred: &LinearView<'_, F>,
+        gt_packed: &LinearView<'_, u32>,
+        dl_dpartials: &LinearView<'_, F>,
+        saved_partials: ComptimeOption<&LinearView<'static, F>>,
         dl_dpred: &mut Tensor<F>,
         h: u32,
         w: u32,
@@ -589,7 +593,7 @@ mod kernels {
                 let mut g = F::cast_from(0.0_f32);
                 if alpha_match {
                     let (_, gt_a) = read_gt::<F>(gt_packed, 0u32, pix_y, pix_x, false, w);
-                    let diff = pred[idx] - gt_a;
+                    let diff = pred.read(idx) - gt_a;
                     let zero = F::cast_from(0.0_f32);
                     let sign = if diff > zero {
                         F::cast_from(1.0_f32)
@@ -633,7 +637,7 @@ mod kernels {
                 } else {
                     gt_c
                 };
-                let diff = pred[idx] - gt_eff;
+                let diff = pred.read(idx) - gt_eff;
                 let zero = F::cast_from(0.0_f32);
                 let sign = if diff > zero {
                     F::cast_from(1.0_f32)
@@ -924,7 +928,7 @@ mod kernels {
             s2 += buf_b[bc + 2] * wc;
 
             let pix_idx = ((pix_y * w + pix_x) * cn + c) as usize;
-            let p1 = pred[pix_idx];
+            let p1 = pred.read(pix_idx);
             let (gt_c, gt_a) = read_gt::<F>(gt_packed, c, pix_y, pix_x, false, w);
             let gt_eff = if composite {
                 gt_c + (F::cast_from(1.0_f32) - gt_a) * bg_c
@@ -961,10 +965,10 @@ mod kernels {
     /// Decode `gt_packed` to `[H, W, 3]` f32 RGB. Comptime `composite` gates
     /// the `gt + (1 - gt.a) * bg` math; callers pass false when the source
     /// has no real alpha or when `bg == 0`. Used by the LPIPS path.
-    #[cube(launch)]
+    #[cube(launch_unchecked)]
     pub fn unpack_gt_rgb_kernel<F: Float>(
-        gt_packed: &Tensor<u32>,
-        out: &mut Tensor<F>,
+        gt_packed: &LinearView<'_, u32>,
+        out: &mut LinearViewMut<'_, F>,
         h: u32,
         w: u32,
         bg_r: f32,
@@ -977,7 +981,7 @@ mod kernels {
         if pix_x >= w || pix_y >= h {
             terminate!();
         }
-        let val = gt_packed[(pix_y * w + pix_x) as usize];
+        let val = gt_packed.read((pix_y * w + pix_x) as usize);
         let mut r = f32::cast_from(val & 0xffu32) * INV_255;
         let mut g = f32::cast_from((val >> 8u32) & 0xffu32) * INV_255;
         let mut b = f32::cast_from((val >> 16u32) & 0xffu32) * INV_255;
@@ -988,9 +992,9 @@ mod kernels {
             b += inv_a * bg_b;
         }
         let base = ((pix_y * w + pix_x) * 3u32) as usize;
-        out[base] = F::cast_from(r);
-        out[base + 1] = F::cast_from(g);
-        out[base + 2] = F::cast_from(b);
+        out.write(base, F::cast_from(r));
+        out.write(base + 1, F::cast_from(g));
+        out.write(base + 2, F::cast_from(b));
     }
 }
 
@@ -1040,12 +1044,13 @@ fn channel_weights(cfg: &ImageLossConfig, h: u32, w: u32) -> (f32, f32) {
     (1.0 / (3.0 * pixels), cfg.alpha_weight / pixels)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, burn::backend::ExtensionType)]
 struct ImageLossForwardSaved<B: Backend> {
     map: FloatTensor<B>,
     partials: FloatTensor<B>,
 }
 
+#[burn::backend::backend_extension(Cube)]
 trait SavedLossOps: Backend {
     fn image_loss_forward_saved(
         pred: FloatTensor<Self>,
@@ -1104,20 +1109,37 @@ pub trait LossOps: Backend {
     fn unpack_gt_rgb(gt_packed: IntTensor<Self>, composite_bg: Option<Vec3>) -> FloatTensor<Self>;
 }
 
+fn packed_dims(gt_packed: &CubeTensor) -> (u32, u32) {
+    let dims = gt_packed.shape();
+    assert_eq!(dims.num_dims(), 2, "expected [H, W] gt_packed");
+    assert!(
+        matches!(gt_packed.dtype, DType::I32 | DType::U32),
+        "expected 32-bit packed RGBA pixels"
+    );
+    assert!(
+        dims[0] > 0 && dims[1] > 0 && dims.num_elements() <= u32::MAX as usize / 3,
+        "expected a nonempty image with 32-bit RGB indices"
+    );
+    (dims[0] as u32, dims[1] as u32)
+}
+
 /// `[H, W, C]` dims of a pred tensor, checked against `gt_packed`.
 fn image_dims(pred: &CubeTensor, gt_packed: &CubeTensor) -> (u32, u32, u32) {
-    let dims = pred.shape().as_slice().to_vec();
-    assert_eq!(dims.len(), 3, "image loss expects [H, W, C] pred");
-    let (h, w, c) = (dims[0] as u32, dims[1] as u32, dims[2] as u32);
+    let (h, w) = packed_dims(gt_packed);
+    let dims = pred.shape();
+    assert_eq!(pred.dtype, DType::F32, "image loss expects f32 pred");
+    assert_eq!(dims.num_dims(), 3, "image loss expects [H, W, C] pred");
+    assert_eq!(dims[0], h as usize, "gt_packed height must match pred");
+    assert_eq!(dims[1], w as usize, "gt_packed width must match pred");
     assert!(
-        c == 3 || c == 4,
-        "image loss expects 3 or 4 channels, got {c}"
+        matches!(dims[2], 3 | 4),
+        "image loss expects 3 or 4 channels"
     );
-    let gt_dims = gt_packed.shape().as_slice().to_vec();
-    assert_eq!(gt_dims.len(), 2, "image loss expects [H, W] gt_packed");
-    assert_eq!(gt_dims[0] as u32, h, "gt_packed height must match pred");
-    assert_eq!(gt_dims[1] as u32, w, "gt_packed width must match pred");
-    (h, w, c)
+    assert!(
+        u32::try_from(dims.num_elements()).is_ok(),
+        "pred uses 32-bit indices"
+    );
+    (h, w, dims[2] as u32)
 }
 
 fn cube_count_3d(c: u32, h: u32, w: u32) -> burn::cubecl::prelude::CubeCount {
@@ -1181,8 +1203,6 @@ fn launch_image_forward_impl(
 ) -> (CubeTensor, Option<CubeTensor>) {
     use burn::cubecl::prelude::CubeDim;
 
-    let pred = into_contiguous(pred);
-    let gt_packed = into_contiguous(gt_packed);
     let (h, w, cn) = image_dims(&pred, &gt_packed);
     let planes = planes(&cfg, cn);
     let (rgb_weight, alpha_weight) = channel_weights(&cfg, h, w);
@@ -1201,8 +1221,7 @@ fn launch_image_forward_impl(
         )
     } else {
         (
-            burn_cubecl::ops::numeric::zeros_client(
-                client.clone(),
+            zeros(
                 device.clone(),
                 Shape::new([h as usize, w as usize, cn as usize]),
                 DType::F32,
@@ -1210,32 +1229,38 @@ fn launch_image_forward_impl(
             create_tensor([1], &device, DType::F32),
         )
     };
-    let saved =
-        save_partials.then(|| create_tensor([9, h as usize, w as usize], &device, DType::F32));
-    kernels::image_loss_forward_kernel::launch::<f32>(
-        &client,
-        cube_count_3d(planes, h, w),
-        CubeDim::new_2d(kernels::BLOCK_X, kernels::BLOCK_Y),
-        pred.into_tensor_arg(),
-        gt_packed.into_tensor_arg(),
-        map.clone().into_tensor_arg(),
-        partials.clone().into_tensor_arg(),
-        saved.clone().map(|t| t.into_tensor_arg()).into(),
-        h,
-        w,
-        cn,
-        cfg.l1_weight,
-        cfg.ssim_weight,
-        rgb_weight,
-        alpha_weight,
-        bg.x,
-        bg.y,
-        bg.z,
-        composite,
-        cfg.mask,
-        reduce,
-        cfg.ssim_weight == 0.0 && !save_partials,
-    );
+    let saved = save_partials.then(|| {
+        assert!(h * w <= u32::MAX / 9, "saved partials use 32-bit indices");
+        create_tensor([9, h as usize, w as usize], &device, DType::F32)
+    });
+    // SAFETY: `image_dims` checked the inputs, `coords` keeps the halo inside
+    // the image, and the output the mode selects is sized for it.
+    unsafe {
+        kernels::image_loss_forward_kernel::launch_unchecked::<f32>(
+            &client,
+            cube_count_3d(planes, h, w),
+            CubeDim::new_2d(kernels::BLOCK_X, kernels::BLOCK_Y),
+            pred.into_linear_view(),
+            gt_packed.into_linear_view(),
+            map.clone().into_linear_view(),
+            partials.clone().into_tensor_arg(),
+            saved.clone().map(|t| t.into_tensor_arg()).into(),
+            h,
+            w,
+            cn,
+            cfg.l1_weight,
+            cfg.ssim_weight,
+            rgb_weight,
+            alpha_weight,
+            bg.x,
+            bg.y,
+            bg.z,
+            composite,
+            cfg.mask,
+            reduce,
+            cfg.ssim_weight == 0.0 && !save_partials,
+        );
+    }
     (if reduce { partials } else { map }, saved)
 }
 
@@ -1278,12 +1303,10 @@ fn launch_image_backward_impl(
 ) -> CubeTensor {
     use burn::cubecl::prelude::CubeDim;
 
-    let pred = into_contiguous(pred);
-    let gt_packed = into_contiguous(gt_packed);
-    let dl_dpartials = into_contiguous(dl_dpartials);
     let (h, w, cn) = image_dims(&pred, &gt_packed);
     let alpha_match = alpha_match(&cfg, cn);
     let (rgb_weight, alpha_weight) = channel_weights(&cfg, h, w);
+    assert_eq!(dl_dpartials.dtype, DType::F32, "expected f32 loss gradient");
     assert_eq!(
         dl_dpartials.shape().as_slice(),
         &[
@@ -1312,47 +1335,54 @@ fn launch_image_backward_impl(
             hardware.max_cube_dim,
         )
     });
-    kernels::image_loss_backward_kernel::launch::<f32>(
-        &client,
-        cube_count_3d_bwd(cn, h, w, tile),
-        CubeDim::new_2d(tile, tile),
-        pred.into_tensor_arg(),
-        gt_packed.into_tensor_arg(),
-        dl_dpartials.into_tensor_arg(),
-        saved.map(|t| into_contiguous(t).into_tensor_arg()).into(),
-        dl_dpred.clone().into_tensor_arg(),
-        h,
-        w,
-        cn,
-        cfg.l1_weight,
-        cfg.ssim_weight,
-        rgb_weight,
-        alpha_weight,
-        bg.x,
-        bg.y,
-        bg.z,
-        composite,
-        cfg.mask,
-        tile,
-        alpha_match,
-        cfg.ssim_weight == 0.0,
-    );
+    if let Some(partials) = &saved {
+        assert_eq!(
+            partials.shape().as_slice(),
+            &[9, h as usize, w as usize],
+            "saved SSIM partials must be [9, H, W]"
+        );
+    }
+    // SAFETY: as for the forward, with the chain and optional saved partials
+    // checked above. Each tile writes only its in-bounds pixels.
+    unsafe {
+        kernels::image_loss_backward_kernel::launch_unchecked::<f32>(
+            &client,
+            cube_count_3d_bwd(cn, h, w, tile),
+            CubeDim::new_2d(tile, tile),
+            pred.into_linear_view(),
+            gt_packed.into_linear_view(),
+            dl_dpartials.into_linear_view(),
+            saved.map(|t| t.into_linear_view()).into(),
+            dl_dpred.clone().into_tensor_arg(),
+            h,
+            w,
+            cn,
+            cfg.l1_weight,
+            cfg.ssim_weight,
+            rgb_weight,
+            alpha_weight,
+            bg.x,
+            bg.y,
+            bg.z,
+            composite,
+            cfg.mask,
+            tile,
+            alpha_match,
+            cfg.ssim_weight == 0.0,
+        );
+    }
     dl_dpred
 }
 
 fn launch_unpack_gt_rgb(gt_packed: CubeTensor, composite_bg: Option<Vec3>) -> CubeTensor {
     use burn::cubecl::prelude::{CubeCount, CubeDim};
 
-    let gt_packed = into_contiguous(gt_packed);
-    let dims = gt_packed.shape().as_slice().to_vec();
-    assert_eq!(dims.len(), 2, "unpack_gt_rgb expects [H, W] gt_packed");
-    let (h, w) = (dims[0] as u32, dims[1] as u32);
+    let (h, w) = packed_dims(&gt_packed);
     let composite = composite_bg.is_some();
     let bg = composite_bg.unwrap_or(Vec3::ZERO);
 
     let client = gt_packed.client.clone();
-    let out = burn_cubecl::ops::numeric::zeros_client(
-        client.clone(),
+    let out = zeros(
         gt_packed.device.clone(),
         Shape::new([h as usize, w as usize, 3]),
         DType::F32,
@@ -1362,19 +1392,22 @@ fn launch_unpack_gt_rgb(gt_packed: CubeTensor, composite_bg: Option<Vec3>) -> Cu
         h.div_ceil(kernels::BLOCK_Y),
         1,
     );
-    kernels::unpack_gt_rgb_kernel::launch::<f32>(
-        &client,
-        cube_count,
-        CubeDim::new_2d(kernels::BLOCK_X, kernels::BLOCK_Y),
-        gt_packed.into_tensor_arg(),
-        out.clone().into_tensor_arg(),
-        h,
-        w,
-        bg.x,
-        bg.y,
-        bg.z,
-        composite,
-    );
+    // SAFETY: pixels outside `h x w` are skipped.
+    unsafe {
+        kernels::unpack_gt_rgb_kernel::launch_unchecked::<f32>(
+            &client,
+            cube_count,
+            CubeDim::new_2d(kernels::BLOCK_X, kernels::BLOCK_Y),
+            gt_packed.into_linear_view(),
+            out.clone().into_linear_view(),
+            h,
+            w,
+            bg.x,
+            bg.y,
+            bg.z,
+            composite,
+        );
+    }
     out
 }
 
@@ -1713,7 +1746,7 @@ mod tests {
             CubeTensor::new_contiguous(flat.client, flat.device, shape, flat.handle, flat.dtype)
         }
 
-        let device = CubeDevice::Wgpu(brush_cube::test_helpers::test_device().await);
+        let device = brush_cube::test_helpers::test_device().await;
         let (c, h, w) = (4usize, 17usize, 19usize);
         let pred: Vec<f32> = (0..c * h * w)
             .map(|i| 0.1 + ((i * 17 + 3) % 71) as f32 / 100.0)
@@ -1795,6 +1828,7 @@ mod tests {
     #[tokio::test]
     async fn saved_partials_match_recomputed_forward_and_vjp() {
         use brush_cube::{CubeDevice, CubeTensor, create_tensor_from_slice};
+        use burn::backend::ops::FloatTensorOps;
         use burn::tensor::Shape;
 
         fn shaped_f32(data: &[f32], shape: Shape, device: &CubeDevice) -> CubeTensor {
@@ -1818,7 +1852,7 @@ mod tests {
             }
         }
 
-        let device = CubeDevice::Wgpu(brush_cube::test_helpers::test_device().await);
+        let device = brush_cube::test_helpers::test_device().await;
         let (c, h, w) = (4usize, 17usize, 19usize);
         let pred_data: Vec<f32> = (0..c * h * w)
             .map(|i| 0.05 + ((i * 17 + 3) % 83) as f32 / 100.0)
@@ -1852,6 +1886,12 @@ mod tests {
 
         let control_map = launch_image_forward(make_pred(), make_gt(), cfg, true);
         let (saved_map, partials) = launch_image_forward_saved(make_pred(), make_gt(), cfg);
+        // Keep the same [9, H, W] values but change the storage order to
+        // exercise the optional layout-aware input on the saved path.
+        let swapped = CubeBackend::float_swap_dims(partials, 1, 2);
+        let partials =
+            CubeBackend::float_swap_dims(burn_cubecl::kernel::into_contiguous(swapped), 1, 2);
+        assert!(!partials.is_contiguous(), "expected strided saved partials");
         let control_grad = launch_image_backward(make_pred(), make_gt(), make_chain(), cfg);
         let saved_grad =
             launch_image_backward_saved(make_pred(), make_gt(), make_chain(), partials, cfg);

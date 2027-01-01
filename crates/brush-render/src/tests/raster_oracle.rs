@@ -159,7 +159,7 @@ async fn render_test_scene(
     pass: RasterPass,
     img_size: UVec2,
 ) -> (Vec<f32>, Vec<f32>, u32, [usize; 3]) {
-    let device = CubeDevice::Wgpu(brush_cube::test_helpers::test_device().await);
+    let device = brush_cube::test_helpers::test_device().await;
     let camera = Camera::new(
         glam::vec3(0.0, 0.0, -3.0),
         glam::Quat::IDENTITY,

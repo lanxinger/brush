@@ -6,13 +6,11 @@
 //! payload; zero-filled grids (and zero vignetting params) are the identity
 //! transform.
 
-use brush_cube::{MainBackend, MainBackendBase};
-use brush_render::burn_glue::{
-    AutodiffMain, unwrap_ad_wgpu_float, wrap_ad_wgpu_float, wrap_wgpu_float,
-};
+use brush_cube::MainBackendBase;
+use brush_render::burn_glue::{AutodiffMain, unwrap_ad_wgpu_float, wrap_ad_wgpu_float};
 use burn::{
     backend::{
-        Backend, TensorMetadata,
+        Backend, Dispatch, TensorMetadata,
         autodiff::{
             checkpoint::{base::Checkpointer, strategy::NoCheckpointing},
             grads::Gradients,
@@ -51,31 +49,32 @@ impl GridPayload {
 }
 
 /// Backend hooks for the hybrid PPISP-grid kernels.
-pub trait PpispGridOps<B: Backend> {
+#[burn::backend::backend_extension(Cube)]
+pub trait PpispGridOps: Backend {
     #[allow(clippy::too_many_arguments)]
     fn ppisp_grid_fwd(
-        grids: FloatTensor<B>,
-        vignetting: FloatTensor<B>,
-        rgb: FloatTensor<B>,
+        grids: FloatTensor<Self>,
+        vignetting: FloatTensor<Self>,
+        rgb: FloatTensor<Self>,
         view_idx: usize,
         camera_idx: usize,
         payload: GridPayload,
-    ) -> FloatTensor<B>;
+    ) -> FloatTensor<Self>;
 
     /// Returns `(dL/dgrids, vignetting partials [num_cubes, 15], dL/drgb)`;
     /// the grid gradient is full-size with only the active view's slice
     /// populated, and the caller reduces the vignetting partials.
     #[allow(clippy::too_many_arguments)]
     fn ppisp_grid_bwd_raw(
-        grids: FloatTensor<B>,
-        vignetting: FloatTensor<B>,
-        rgb: FloatTensor<B>,
-        v_out: FloatTensor<B>,
+        grids: FloatTensor<Self>,
+        vignetting: FloatTensor<Self>,
+        rgb: FloatTensor<Self>,
+        v_out: FloatTensor<Self>,
         view_idx: usize,
         camera_idx: usize,
         payload: GridPayload,
         subsample: GradSubsample,
-    ) -> (FloatTensor<B>, FloatTensor<B>, FloatTensor<B>);
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
 }
 
 fn img_dims(rgb: &CubeTensor) -> (u32, u32, u32) {
@@ -216,7 +215,7 @@ fn launch_bwd(
     (grad_grids, vig_partials, grad_rgb)
 }
 
-impl PpispGridOps<Self> for MainBackendBase {
+impl PpispGridOps for MainBackendBase {
     fn ppisp_grid_fwd(
         grids: FloatTensor<Self>,
         vignetting: FloatTensor<Self>,
@@ -244,7 +243,7 @@ impl PpispGridOps<Self> for MainBackendBase {
     }
 }
 
-impl PpispGridOps<Self> for Fusion<MainBackendBase> {
+impl PpispGridOps for Fusion<MainBackendBase> {
     fn ppisp_grid_fwd(
         grids: FloatTensor<Self>,
         vignetting: FloatTensor<Self>,
@@ -322,7 +321,7 @@ impl PpispGridOps<Self> for Fusion<MainBackendBase> {
 /// Full backward: kernel launch + reduce the vignetting partials into a
 /// full-shape `[num_cameras, 3, 5]` gradient at the active camera row.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn ppisp_grid_backward<B: Backend + PpispGridOps<B>>(
+fn ppisp_grid_backward<B: PpispGridOps>(
     grids: FloatTensor<B>,
     vignetting: FloatTensor<B>,
     rgb: FloatTensor<B>,
@@ -375,7 +374,7 @@ struct PpispGridState<B: Backend> {
     subsample: GradSubsample,
 }
 
-impl<B: Backend + PpispGridOps<B>> Backward<B, 3> for PpispGridBackward {
+impl<B: PpispGridOps> Backward<B, 3> for PpispGridBackward {
     type State = PpispGridState<B>;
 
     fn backward(
@@ -434,7 +433,7 @@ pub fn ppisp_grid_apply(
     let grids_p = grids_ad.into_primitive();
     let vig_p = vig_ad.into_primitive();
     let rgb_p = rgb_ad.into_primitive();
-    let out = <MainBackend as PpispGridOps<MainBackend>>::ppisp_grid_fwd(
+    let out = Dispatch::ppisp_grid_fwd(
         grids_p.clone(),
         vig_p.clone(),
         rgb_p.clone(),
@@ -471,14 +470,13 @@ pub fn ppisp_grid_apply_inner(
     camera_idx: usize,
     payload: GridPayload,
 ) -> Tensor<3> {
-    use brush_render::burn_glue::unwrap_wgpu_float;
-    let out = <MainBackend as PpispGridOps<MainBackend>>::ppisp_grid_fwd(
-        unwrap_wgpu_float(grids),
-        unwrap_wgpu_float(vignetting),
-        unwrap_wgpu_float(rgb),
+    let out = Dispatch::ppisp_grid_fwd(
+        grids.into_dispatch(),
+        vignetting.into_dispatch(),
+        rgb.into_dispatch(),
         view_idx,
         camera_idx,
         payload,
     );
-    wrap_wgpu_float::<3>(out)
+    Tensor::from_dispatch(out)
 }

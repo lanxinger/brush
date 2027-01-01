@@ -16,8 +16,13 @@ pub fn create_tensor<const D: usize>(
 ) -> CubeTensor {
     let client = device.client();
 
+    // On wasm32 even a valid u32 intersection count can overflow the byte
+    // size. Unchecked launches require storage for every logical element.
+    let bufsize = shape
+        .iter()
+        .try_fold(dtype.size(), |bytes, &dim| bytes.checked_mul(dim))
+        .expect("tensor byte size exceeds the host address space");
     let shape = Shape::from(shape.to_vec());
-    let bufsize = shape.num_elements() * dtype.size();
     let mut buffer = client.empty(bufsize);
 
     if cfg!(test) {
@@ -43,6 +48,7 @@ pub fn create_tensor_from_slice<T: Pod>(
     device: &CubeDevice,
     dtype: DType,
 ) -> CubeTensor {
+    assert_eq!(size_of::<T>(), dtype.size(), "tensor element size mismatch");
     let client = device.client();
     let handle = client.create_from_slice(bytemuck::cast_slice(data));
     CubeTensor::new_contiguous(

@@ -21,6 +21,8 @@ default = ["native-msl"]
 tracy = ["dep:tracing-subscriber", "dep:tracing-tracy"]
 debug-validation = ["brush-render/debug-validation", "brush-process/debug-validation"]
 native-msl = ["brush-render/native-msl", "brush-process/native-msl"]
+# Train on cubecl's CUDA runtime; the viewer stays on wgpu.
+cuda = ["brush-process/cuda"]
 
 [dependencies]
 # Brush deps.

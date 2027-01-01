@@ -12,13 +12,6 @@ pub const ELEMENTS_PER_THREAD: u32 = 4;
 pub const BLOCK_SIZE: u32 = WG * ELEMENTS_PER_THREAD;
 pub const BLOCK_SIZE_USIZE: usize = BLOCK_SIZE as usize;
 
-/// Upper bound on the number of planes (subgroups) inside a cube. Plane size
-/// varies by hardware: 8/16 on some Intel, 32 on Apple/most Intel/NVIDIA, 64
-/// on AMD wave64. With 256 threads the worst case is 32 planes of 8, so the
-/// per-plane partials below are padded to 32. Cubes wider than 256 threads
-/// need this raised.
-pub const MAX_PLANES: usize = 32;
-
 /// Exclusive prefix sum of `value` over the whole cube. Returns the exclusive
 /// prefix for this thread and the cube total (uniform across the cube).
 ///
@@ -28,7 +21,8 @@ pub const MAX_PLANES: usize = 32;
 /// between calls to keep one call's reads ahead of the next call's writes.
 #[cube]
 pub fn cube_exclusive_sum(value: u32) -> (u32, u32) {
-    let mut partials = Shared::new_slice(MAX_PLANES);
+    // One slot per possible plane, even on devices with narrow subgroups.
+    let mut partials = Shared::new_slice(WG as usize);
     let mut total_shared = Shared::new_slice(1usize);
 
     let plane_id = UNIT_POS / PLANE_DIM;
@@ -41,11 +35,12 @@ pub fn cube_exclusive_sum(value: u32) -> (u32, u32) {
     sync_cube();
 
     if num_planes <= PLANE_DIM {
-        let v = select(
-            UNIT_POS_PLANE < num_planes,
-            partials[UNIT_POS_PLANE as usize],
-            0u32,
-        );
+        // Only the first plane needs to read the totals, before it overwrites
+        // them with the exclusive scan. Other planes must not race that write.
+        let mut v = 0u32;
+        if plane_id == 0u32 && UNIT_POS_PLANE < num_planes {
+            v = partials[UNIT_POS_PLANE as usize];
+        }
         let scanned = plane_exclusive_sum(v);
         if plane_id == 0u32 {
             if UNIT_POS_PLANE < num_planes {
@@ -119,7 +114,7 @@ pub fn block_scan(lds: &mut Shared<[u32]>, base: u32, #[comptime] inclusive: boo
 
 /// Inclusive scan within each block of [`BLOCK_SIZE`] elements. Each cube
 /// writes its block's total to `block_sums[CUBE_POS]` for the next level.
-#[cube(launch)]
+#[cube(launch_unchecked)]
 pub fn scan_blocks_kernel(
     input: &Tensor<u32>,
     output: &mut Tensor<u32>,
@@ -127,6 +122,10 @@ pub fn scan_blocks_kernel(
 ) {
     let n = input.len() as u32;
     let block = CUBE_POS as u32;
+    // Large dispatches are rounded up, leaving cubes past the last block.
+    if block >= block_sums.len() as u32 {
+        terminate!();
+    }
     let base = block * BLOCK_SIZE;
 
     let mut lds = Shared::new_slice(BLOCK_SIZE_USIZE);
@@ -158,8 +157,12 @@ pub fn scan_blocks_kernel(
 
 /// Add each block's exclusive offset, taken from the inclusive scan of the
 /// block sums, to every element of `output`.
-#[cube(launch)]
+#[cube(launch_unchecked)]
 pub fn add_block_offsets_kernel(scanned_sums: &Tensor<u32>, output: &mut Tensor<u32>) {
+    // Reject padded cubes before flattening the index can wrap to zero.
+    if CUBE_POS as u32 > (output.len() as u32 - 1u32) / WG {
+        terminate!();
+    }
     let idx = ABSOLUTE_POS as u32;
     if idx >= output.len() as u32 {
         terminate!();

@@ -1,4 +1,5 @@
 use burn::backend::TensorMetadata;
+use burn::tensor::DType;
 use burn_cubecl::tensor::CubeTensor;
 use std::collections::HashMap;
 
@@ -24,6 +25,8 @@ impl DimCheck<'_> {
 
     pub fn check_dims(mut self, name: &str, tensor: &CubeTensor, bounds: &[DimBound]) -> Self {
         let shape = &tensor.shape();
+        assert_eq!(shape.rank(), bounds.len(), "Rank mismatch in {name}");
+        assert_eq!(tensor.dtype, DType::F32, "{name} must hold f32 values");
 
         match self.device.as_ref() {
             None => self.device = Some(tensor.device.clone()),
@@ -32,12 +35,6 @@ impl DimCheck<'_> {
                 "Tensors {name} should be on same device to start with."
             ),
         }
-        assert!(
-            tensor.is_contiguous(),
-            "Tensor {name} must be contiguous {:?}",
-            tensor.shape()
-        );
-
         for (cur_dim, bound) in shape.iter().zip(bounds) {
             match bound {
                 DimBound::Exact(dim) => {

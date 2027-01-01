@@ -326,13 +326,19 @@ async fn candidate_selector_preserves_forward_backward_and_aux() {
     }
 }
 
-#[cfg(all(
-    feature = "native-msl",
-    target_os = "macos",
-    target_arch = "aarch64",
-    not(target_family = "wasm")
-))]
+#[cfg(not(target_family = "wasm"))]
 #[tokio::test]
+async fn deferred_sh_request_matches_renderer_build() {
+    // The desktop app can enable native MSL on brush-render even when the
+    // bench package itself was built without its native-msl feature.
+    if brush_render::native_msl::is_apple_silicon_msl_build() {
+        deferred_sh_bridge_preserves_other_gradients_and_aux().await;
+    } else {
+        deferred_sh_request_falls_back_to_dense_off_native_msl().await;
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
 async fn deferred_sh_bridge_preserves_other_gradients_and_aux() {
     let device =
         burn::tensor::Device::from(brush_cube::test_helpers::test_device().await).autodiff();
@@ -373,7 +379,10 @@ async fn deferred_sh_bridge_preserves_other_gradients_and_aux() {
         let dense_grads = dense.img.mean().backward();
         let dense_transforms = read_vec(dense_splats.transforms.grad(&dense_grads).unwrap()).await;
         let dense_opacity = read_vec(dense_splats.raw_opacities.grad(&dense_grads).unwrap()).await;
-        assert!(dense_splats.sh_coeffs.grad(&dense_grads).is_some());
+        assert!(
+            dense_splats.sh_coeffs.grad(&dense_grads).is_some(),
+            "dense rendering must populate SH gradients"
+        );
 
         let deferred_splats = make_splats();
         let deferred = render_splats_for_training(
@@ -403,27 +412,43 @@ async fn deferred_sh_bridge_preserves_other_gradients_and_aux() {
         let deferred_opacity =
             read_vec(deferred_splats.raw_opacities.grad(&deferred_grads).unwrap()).await;
 
-        assert!(deferred_splats.sh_coeffs.grad(&deferred_grads).is_none());
+        assert!(
+            deferred_splats.sh_coeffs.grad(&deferred_grads).is_none(),
+            "deferred rendering must skip the dense SH gradient"
+        );
         assert!(
             deferred_moment_holder.grad(&deferred_grads).is_none(),
             "deferred SH must not compute an unused compact second moment"
         );
         assert_eq!(
             sparse.compact_grads.dims(),
-            [num_visible.max(1) as usize, 10]
+            [num_visible.max(1) as usize, 10],
+            "compact gradients need one row per visible splat, with at least one row"
         );
-        assert_eq!(sparse.render_transforms.dims(), [scene.raw_opac.len(), 10]);
-        assert!(sparse.global_from_compact_gid.dims()[0] >= num_visible.max(1) as usize);
-        assert_eq!(sparse.project_uniforms.num_visible, num_visible);
+        assert_eq!(
+            sparse.render_transforms.dims(),
+            [scene.raw_opac.len(), 10],
+            "deferred transforms must cover the original scene"
+        );
+        assert!(
+            sparse.global_from_compact_gid.dims()[0] >= num_visible.max(1) as usize,
+            "every compact gradient needs a global index"
+        );
+        assert_eq!(
+            sparse.project_uniforms.num_visible, num_visible,
+            "deferred projection must use the forward visibility count"
+        );
         assert_eq!(
             sparse.project_uniforms.total_splats as usize,
-            scene.raw_opac.len()
+            scene.raw_opac.len(),
+            "deferred projection must retain the full splat count"
         );
         assert!(
             read_vec(sparse.compact_grads)
                 .await
                 .iter()
-                .all(|v| v.is_finite())
+                .all(|v| v.is_finite()),
+            "deferred gradients must be finite"
         );
 
         assert_close(
@@ -440,17 +465,16 @@ async fn deferred_sh_bridge_preserves_other_gradients_and_aux() {
                 read_vec(deferred_refine_holder.grad(&deferred_grads).unwrap()).await;
             assert_close("deferred refine weight", &deferred_refine, &dense_refine);
         } else {
-            assert!(dense_refine_holder.grad(&dense_grads).is_none());
-            assert!(deferred_refine_holder.grad(&deferred_grads).is_none());
+            assert!(
+                dense_refine_holder.grad(&dense_grads).is_none()
+                    && deferred_refine_holder.grad(&deferred_grads).is_none(),
+                "neither path should compute disabled refinement weights"
+            );
         }
     }
 }
 
-#[cfg(all(
-    not(target_family = "wasm"),
-    not(all(feature = "native-msl", target_os = "macos", target_arch = "aarch64"))
-))]
-#[tokio::test]
+#[cfg(not(target_family = "wasm"))]
 async fn deferred_sh_request_falls_back_to_dense_off_native_msl() {
     let device =
         burn::tensor::Device::from(brush_cube::test_helpers::test_device().await).autodiff();
@@ -466,9 +490,12 @@ async fn deferred_sh_request_falls_back_to_dense_off_native_msl() {
     )
     .await;
 
-    assert!(output.deferred_sh_grad.is_none());
+    assert!(output.deferred_sh_grad.is_none(), "expected dense fallback");
     let grads = output.img.mean().backward();
-    assert!(splats.sh_coeffs.grad(&grads).is_some());
+    assert!(
+        splats.sh_coeffs.grad(&grads).is_some(),
+        "the fallback must preserve dense SH gradients"
+    );
 }
 
 async fn analytical_at(

@@ -12,6 +12,7 @@ native-msl = [
     "brush-train/native-msl",
 ]
 raster-census = ["brush-render/raster-census"]
+cuda = ["brush-process/cuda"]
 
 [dependencies]
 brush-render.path = "../brush-render"
@@ -39,6 +40,7 @@ brush-rerun = { path = "../brush-rerun" }
 rerun = { workspace = true }
 
 [dev-dependencies]
+brush-loss.path = "../brush-loss"
 brush-async = { path = "../brush-async" }
 brush-cube = { path = "../brush-cube" }
 # Keep full tensor/gradient validation in tests. The Divan executable disables
@@ -66,6 +68,8 @@ wasm-logger = "0.2"
 console_error_panic_hook = "0.1"
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+serde = { workspace = true, features = ["derive"] }
+tempfile = "3.23.0"
 env_logger = "0.11"
 
 [[bench]]

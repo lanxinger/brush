@@ -5,13 +5,11 @@
 //! Burn autodiff op, the `PpispModel` module and its (tensor-op based)
 //! parameter regularisation.
 
-use brush_cube::{MainBackend, MainBackendBase};
-use brush_render::burn_glue::{
-    AutodiffMain, unwrap_ad_wgpu_float, wrap_ad_wgpu_float, wrap_wgpu_float,
-};
+use brush_cube::MainBackendBase;
+use brush_render::burn_glue::{AutodiffMain, unwrap_ad_wgpu_float, wrap_ad_wgpu_float};
 use burn::{
     backend::{
-        Backend, TensorMetadata,
+        Backend, Dispatch, TensorMetadata,
         autodiff::{
             checkpoint::{base::Checkpointer, strategy::NoCheckpointing},
             grads::Gradients,
@@ -62,34 +60,35 @@ impl PpispStages {
 }
 
 /// Backend hooks for the PPISP kernels.
-pub trait PpispOps<B: Backend> {
+#[burn::backend::backend_extension(Cube)]
+pub trait PpispOps: Backend {
     /// Apply the full pipeline to `rgb` `[h, w, 3|4]` (alpha untouched).
     #[allow(clippy::too_many_arguments)]
     fn ppisp_fwd(
-        exposure: FloatTensor<B>,
-        vignetting: FloatTensor<B>,
-        color: FloatTensor<B>,
-        crf: FloatTensor<B>,
-        rgb: FloatTensor<B>,
+        exposure: FloatTensor<Self>,
+        vignetting: FloatTensor<Self>,
+        color: FloatTensor<Self>,
+        crf: FloatTensor<Self>,
+        rgb: FloatTensor<Self>,
         camera_idx: usize,
         frame_idx: usize,
         stages: PpispStages,
-    ) -> FloatTensor<B>;
+    ) -> FloatTensor<Self>;
 
     /// Raw backward: returns `(partials [num_cubes, 36], dL/drgb)`. The
     /// caller reduces `partials` and scatters into full-shape param grads.
     #[allow(clippy::too_many_arguments)]
     fn ppisp_bwd_raw(
-        exposure: FloatTensor<B>,
-        vignetting: FloatTensor<B>,
-        color: FloatTensor<B>,
-        crf: FloatTensor<B>,
-        rgb: FloatTensor<B>,
-        v_out: FloatTensor<B>,
+        exposure: FloatTensor<Self>,
+        vignetting: FloatTensor<Self>,
+        color: FloatTensor<Self>,
+        crf: FloatTensor<Self>,
+        rgb: FloatTensor<Self>,
+        v_out: FloatTensor<Self>,
         camera_idx: usize,
         frame_idx: usize,
         stages: PpispStages,
-    ) -> (FloatTensor<B>, FloatTensor<B>);
+    ) -> (FloatTensor<Self>, FloatTensor<Self>);
 }
 
 fn ppisp_dims(rgb: &CubeTensor) -> (u32, u32, u32) {
@@ -214,7 +213,7 @@ fn launch_bwd(
     (partials, grad_rgb)
 }
 
-impl PpispOps<Self> for MainBackendBase {
+impl PpispOps for MainBackendBase {
     fn ppisp_fwd(
         exposure: FloatTensor<Self>,
         vignetting: FloatTensor<Self>,
@@ -247,7 +246,7 @@ impl PpispOps<Self> for MainBackendBase {
     }
 }
 
-impl PpispOps<Self> for Fusion<MainBackendBase> {
+impl PpispOps for Fusion<MainBackendBase> {
     fn ppisp_fwd(
         exposure: FloatTensor<Self>,
         vignetting: FloatTensor<Self>,
@@ -330,7 +329,7 @@ impl PpispOps<Self> for Fusion<MainBackendBase> {
 /// frame/camera rows. Returns `(d_exposure, d_vignetting, d_color, d_crf,
 /// d_rgb)`.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn ppisp_backward<B: Backend + PpispOps<B>>(
+fn ppisp_backward<B: PpispOps>(
     exposure: FloatTensor<B>,
     vignetting: FloatTensor<B>,
     color: FloatTensor<B>,
@@ -434,7 +433,7 @@ struct PpispState<B: Backend> {
     stages: PpispStages,
 }
 
-impl<B: Backend + PpispOps<B>> Backward<B, 5> for PpispBackward {
+impl<B: PpispOps> Backward<B, 5> for PpispBackward {
     type State = PpispState<B>;
 
     fn backward(
@@ -477,7 +476,7 @@ impl<B: Backend + PpispOps<B>> Backward<B, 5> for PpispBackward {
 
 /// Apply PPISP to a rendered `[H, W, 3|4]` image (alpha untouched).
 /// Differentiable w.r.t. all four parameter tensors and `rgb`. Inputs must
-/// be on an autodiff-enabled Wgpu device.
+/// be on an autodiff-enabled `CubeCL` device.
 ///
 /// - `exposure`: `[num_frames]` log2-exposure offsets.
 /// - `vignetting`: `[num_cameras, 3, 5]` per-channel `cx, cy, a0, a1, a2`.
@@ -516,7 +515,7 @@ pub fn ppisp_apply(
     let crf_p = crf_ad.into_primitive();
     let rgb_p = rgb_ad.into_primitive();
 
-    let out = <MainBackend as PpispOps<MainBackend>>::ppisp_fwd(
+    let out = Dispatch::ppisp_fwd(
         exp_p.clone(),
         vig_p.clone(),
         color_p.clone(),
@@ -557,18 +556,17 @@ pub fn ppisp_apply_inner(
     frame_idx: usize,
     stages: PpispStages,
 ) -> Tensor<3> {
-    use brush_render::burn_glue::unwrap_wgpu_float;
-    let out = <MainBackend as PpispOps<MainBackend>>::ppisp_fwd(
-        unwrap_wgpu_float(exposure),
-        unwrap_wgpu_float(vignetting),
-        unwrap_wgpu_float(color),
-        unwrap_wgpu_float(crf),
-        unwrap_wgpu_float(rgb),
+    let out = Dispatch::ppisp_fwd(
+        exposure.into_dispatch(),
+        vignetting.into_dispatch(),
+        color.into_dispatch(),
+        crf.into_dispatch(),
+        rgb.into_dispatch(),
         camera_idx,
         frame_idx,
         stages,
     );
-    wrap_wgpu_float::<3>(out)
+    Tensor::from_dispatch(out)
 }
 
 // ---------------------------------------------------------------------------

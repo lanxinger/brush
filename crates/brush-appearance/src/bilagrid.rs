@@ -2,13 +2,11 @@
 //! launches, Fusion dispatch, Burn autodiff ops and the `BilagridModel`
 //! module holding the learned grids.
 
-use brush_cube::{MainBackend, MainBackendBase};
-use brush_render::burn_glue::{
-    AutodiffMain, unwrap_ad_wgpu_float, wrap_ad_wgpu_float, wrap_wgpu_float,
-};
+use brush_cube::MainBackendBase;
+use brush_render::burn_glue::{AutodiffMain, unwrap_ad_wgpu_float, wrap_ad_wgpu_float};
 use burn::{
     backend::{
-        Backend, TensorMetadata,
+        Backend, Dispatch, TensorMetadata,
         autodiff::{
             checkpoint::{base::Checkpointer, strategy::NoCheckpointing},
             grads::Gradients,
@@ -26,23 +24,24 @@ use crate::bilagrid_kernels as kernels;
 use crate::{CasAtomicAdd, HfAtomicAdd, alloc_zeros, contiguous, dispatch_custom};
 
 /// Backend hooks for the bilateral-grid kernels.
-pub trait BilagridOps<B: Backend> {
+#[burn::backend::backend_extension(Cube)]
+pub trait BilagridOps: Backend {
     /// Slice the `view_idx`-th grid of `grids` `[N, 12, L, H, W]` by `rgb`
     /// `[h, w, 3|4]`, returning the transformed image (alpha untouched).
     fn bilagrid_slice_fwd(
-        grids: FloatTensor<B>,
-        rgb: FloatTensor<B>,
+        grids: FloatTensor<Self>,
+        rgb: FloatTensor<Self>,
         view_idx: usize,
-    ) -> FloatTensor<B>;
+    ) -> FloatTensor<Self>;
 
     /// Returns `(dL/dgrids, dL/drgb)`. The grid gradient is full-size with
     /// only the active view's slice populated.
     fn bilagrid_slice_bwd(
-        grids: FloatTensor<B>,
-        rgb: FloatTensor<B>,
-        v_out: FloatTensor<B>,
+        grids: FloatTensor<Self>,
+        rgb: FloatTensor<Self>,
+        v_out: FloatTensor<Self>,
         view_idx: usize,
-    ) -> (FloatTensor<B>, FloatTensor<B>);
+    ) -> (FloatTensor<Self>, FloatTensor<Self>);
 }
 
 /// `(n, channels, l, h, w)` of a `[N, C, L, H, W]` grid tensor.
@@ -184,7 +183,7 @@ fn launch_slice_bwd(
     (grad_grids, grad_rgb)
 }
 
-impl BilagridOps<Self> for MainBackendBase {
+impl BilagridOps for MainBackendBase {
     fn bilagrid_slice_fwd(
         grids: FloatTensor<Self>,
         rgb: FloatTensor<Self>,
@@ -203,7 +202,7 @@ impl BilagridOps<Self> for MainBackendBase {
     }
 }
 
-impl BilagridOps<Self> for Fusion<MainBackendBase> {
+impl BilagridOps for Fusion<MainBackendBase> {
     fn bilagrid_slice_fwd(
         grids: FloatTensor<Self>,
         rgb: FloatTensor<Self>,
@@ -270,7 +269,7 @@ struct BilagridSliceState<B: Backend> {
     view_idx: usize,
 }
 
-impl<B: Backend + BilagridOps<B>> Backward<B, 2> for BilagridSliceBackward {
+impl<B: BilagridOps> Backward<B, 2> for BilagridSliceBackward {
     type State = BilagridSliceState<B>;
 
     fn backward(
@@ -295,7 +294,7 @@ impl<B: Backend + BilagridOps<B>> Backward<B, 2> for BilagridSliceBackward {
 
 /// Apply the `view_idx`-th bilateral grid to a rendered `[H, W, 3|4]` image.
 /// Differentiable w.r.t. both `grids` and `rgb`; the alpha channel (if any)
-/// passes through untouched. Inputs must be on an autodiff-enabled Wgpu
+/// passes through untouched. Inputs must be on an autodiff-enabled `CubeCL`
 /// device.
 pub fn bilagrid_apply(grids: Tensor<5>, rgb: Tensor<3>, view_idx: usize) -> Tensor<3> {
     let grids_ad = unwrap_ad_wgpu_float(grids);
@@ -308,11 +307,7 @@ pub fn bilagrid_apply(grids: Tensor<5>, rgb: Tensor<3>, view_idx: usize) -> Tens
 
     let grids_p = grids_ad.into_primitive();
     let rgb_p = rgb_ad.into_primitive();
-    let out = <MainBackend as BilagridOps<MainBackend>>::bilagrid_slice_fwd(
-        grids_p.clone(),
-        rgb_p.clone(),
-        view_idx,
-    );
+    let out = Dispatch::bilagrid_slice_fwd(grids_p.clone(), rgb_p.clone(), view_idx);
 
     let out_ad: FloatTensor<AutodiffMain> = match prep {
         OpsKind::Tracked(prep) => prep.finish(
@@ -331,12 +326,10 @@ pub fn bilagrid_apply(grids: Tensor<5>, rgb: Tensor<3>, view_idx: usize) -> Tens
 /// Forward-only version of [`bilagrid_apply`] for non-autodiff tensors
 /// (e.g. eval-time visualisation).
 pub fn bilagrid_apply_inner(grids: Tensor<5>, rgb: Tensor<3>, view_idx: usize) -> Tensor<3> {
-    use brush_render::burn_glue::unwrap_wgpu_float;
-    let grids_p = unwrap_wgpu_float(grids);
-    let rgb_p = unwrap_wgpu_float(rgb);
-    let out =
-        <MainBackend as BilagridOps<MainBackend>>::bilagrid_slice_fwd(grids_p, rgb_p, view_idx);
-    wrap_wgpu_float::<3>(out)
+    let grids_p = grids.into_dispatch();
+    let rgb_p = rgb.into_dispatch();
+    let out = Dispatch::bilagrid_slice_fwd(grids_p, rgb_p, view_idx);
+    Tensor::from_dispatch(out)
 }
 
 /// Total-variation regulariser over all views' grids. Returns a `[1]`

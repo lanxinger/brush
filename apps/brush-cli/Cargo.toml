@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [features]
 native-msl = ["brush-process/native-msl"]
+cuda = ["brush-process/cuda"]
 
 [dependencies]
 brush-async.path = "../../crates/brush-async"
